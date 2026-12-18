@@ -5,10 +5,8 @@ import Modal from '../common/Modal'
 export default function Header({
   pageInfo,
   pageTitle = 'Dashboard',
-  companyName = 'Viora Bills',
   currentUser,
   userRole = 'staff',
-  isMobileNavOpen = false,
   onRefresh,
   onOpenChangePassword,
   onLogout,
@@ -36,6 +34,11 @@ export default function Header({
   }, [userMenuOpen])
 
   const fetchNotifications = useCallback(async () => {
+    if (!currentUser) {
+      setNotifications([])
+      setUnreadCount(0)
+      return
+    }
     try {
       const res = await notificationApi.list({ limit: 15 })
       if (res) {
@@ -45,19 +48,25 @@ export default function Header({
     } catch {
       // Ignore background notification fetch errors
     }
-  }, [])
+  }, [currentUser])
 
+  // Sync notifications strictly on mount, auth switch, or role change; clear on logout
   useEffect(() => {
     let ignore = false
     Promise.resolve().then(() => {
       if (!ignore) {
-        fetchNotifications()
+        if (!currentUser) {
+          setNotifications([])
+          setUnreadCount(0)
+        } else {
+          fetchNotifications()
+        }
       }
     })
     return () => {
       ignore = true
     }
-  }, [fetchNotifications])
+  }, [currentUser, fetchNotifications])
 
   const handleMarkAllRead = async () => {
     try {
@@ -71,6 +80,15 @@ export default function Header({
   const handleMarkOneRead = async (id) => {
     try {
       await notificationApi.markRead(id)
+      await fetchNotifications()
+    } catch {
+      // Ignore
+    }
+  }
+
+  const handleDeleteNotification = async (id) => {
+    try {
+      await notificationApi.delete(id)
       await fetchNotifications()
     } catch {
       // Ignore
@@ -343,6 +361,8 @@ export default function Header({
                     className="header-dropdown-item danger"
                     onClick={() => {
                       setUserMenuOpen(false)
+                      setNotifications([])
+                      setUnreadCount(0)
                       onLogout()
                     }}
                     role="menuitem"
@@ -426,22 +446,41 @@ export default function Header({
                     <div style={{ fontWeight: 700, fontSize: '13px', color: '#0f172a' }}>
                       {notif.title}
                     </div>
-                    {!notif.is_read && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {!notif.is_read && (
+                        <button
+                          type="button"
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            fontSize: '11px',
+                            color: '#2563eb',
+                            cursor: 'pointer',
+                            fontWeight: 600,
+                          }}
+                          onClick={() => handleMarkOneRead(notif.id)}
+                        >
+                          Mark read
+                        </button>
+                      )}
                       <button
                         type="button"
                         style={{
                           background: 'none',
                           border: 'none',
-                          fontSize: '11px',
-                          color: '#2563eb',
+                          fontSize: '13px',
+                          color: '#94a3b8',
                           cursor: 'pointer',
-                          fontWeight: 600,
+                          padding: '0 2px',
+                          lineHeight: 1,
                         }}
-                        onClick={() => handleMarkOneRead(notif.id)}
+                        onClick={() => handleDeleteNotification(notif.id)}
+                        title="Dismiss notification"
+                        aria-label="Dismiss notification"
                       >
-                        Mark read
+                        ×
                       </button>
-                    )}
+                    </div>
                   </div>
                   <div style={{ fontSize: '12px', color: '#475569' }}>{notif.message}</div>
                   <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>

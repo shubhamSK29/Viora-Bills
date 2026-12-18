@@ -35,10 +35,22 @@ from PIL import Image as PILImage
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("viora_bills")
 logger.setLevel(logging.INFO)
+from decimal import Decimal
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
 from pymongo import MongoClient, ReturnDocument
-from pymongo.errors import PyMongoError
+from pymongo.errors import PyMongoError, DuplicateKeyError
+
+from money import (
+    ZERO as MONEY_ZERO,
+    to_decimal,
+    round_money,
+    money_float,
+    parse_quantity,
+    qty_float,
+    calculate_invoice_taxes_decimal,
+)
 
 import argon2
 import jwt
@@ -48,6 +60,8 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
@@ -57,6 +71,57 @@ from reportlab.platypus import (
     Image as RLImage,
     HRFlowable,
 )
+
+
+def _register_pdf_unicode_fonts() -> tuple[str, str]:
+    """
+    Register a Unicode TTF font family supporting the Indian Rupee symbol (₹ / U+20B9).
+    Prefers Segoe UI on Windows or Noto Sans / DejaVu Sans on Linux, falling back to Helvetica.
+    """
+    candidates = [
+        (
+            "VioraSans",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\segoeuii.ttf",
+        ),
+        (
+            "VioraSans",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+        ),
+        (
+            "VioraSans",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        ),
+    ]
+    for family, reg_path, bold_path, italic_path in candidates:
+        if os.path.exists(reg_path) and os.path.exists(bold_path):
+            try:
+                pdfmetrics.registerFont(TTFont(family, reg_path))
+                bold_name = f"{family}-Bold"
+                pdfmetrics.registerFont(TTFont(bold_name, bold_path))
+                italic_name = bold_name
+                if os.path.exists(italic_path):
+                    italic_name = f"{family}-Italic"
+                    pdfmetrics.registerFont(TTFont(italic_name, italic_path))
+                pdfmetrics.registerFontFamily(
+                    family,
+                    normal=family,
+                    bold=bold_name,
+                    italic=italic_name if os.path.exists(italic_path) else family,
+                    boldItalic=bold_name,
+                )
+                return family, bold_name
+            except Exception as exc:
+                logger.warning(f"Failed to register Unicode PDF font {reg_path}: {exc}")
+    return "Helvetica", "Helvetica-Bold"
+
+
+PDF_FONT_REGULAR, PDF_FONT_BOLD = _register_pdf_unicode_fonts()
 
 
 app = FastAPI(
@@ -103,6 +168,7 @@ orders_collection = db["orders"]
 carts_collection = db["carts"]
 otps_collection = db["email_otps"]
 payment_schedules_collection = db["payment_schedules"]
+payment_idempotency_collection = db["payment_idempotency"]
 email_delivery_logs_collection = db["email_delivery_logs"]
 
 def setup_database_indexes():
@@ -143,7 +209,16 @@ def setup_database_indexes():
         payments_collection.create_index("status")
         payments_collection.create_index("receipt_number", sparse=True)
         payments_collection.create_index("gateway_payment_id", sparse=True)
+        payments_collection.create_index(
+            "idempotency_key",
+            unique=True,
+            partialFilterExpression={"idempotency_key": {"$type": "string"}},
+        )
         payments_collection.create_index("created_at")
+
+        # Payment Idempotency Keys (DB-backed cross-worker deduplication)
+        payment_idempotency_collection.create_index("key", unique=True)
+        payment_idempotency_collection.create_index("created_at")
 
         # Customer Invitations indexes
         customer_invitations_collection.create_index("token", unique=True)
@@ -351,10 +426,68 @@ except Exception:
 # Security & Cryptography Configuration
 # -------------------------
 password_hasher = argon2.PasswordHasher()
-JWT_SECRET_KEY = os.getenv(
-    "JWT_SECRET_KEY",
-    "viora_bills_super_secure_jwt_secret_key_2026_phase3_deepmind_agy_prod_min_32_chars",
-)
+
+INSECURE_JWT_PLACEHOLDERS = {
+    "replace_with_a_random_secret_at_least_32_characters",
+    "replace_with_a_random_secret",
+    "your_jwt_secret_key_here_minimum_32_characters_long",
+    "change_me_to_a_secure_random_key_at_least_32_chars",
+    "default_jwt_secret_key_change_in_production",
+    "secret",
+    "changeme",
+    "change_me",
+    "placeholder",
+    "your_secret",
+    "your_secret_key",
+    "my_secret_key",
+    "jwt_secret",
+    "jwt_secret_key",
+    "supersecret",
+    "supersecretkey",
+    "admin12345",
+}
+
+
+def _resolve_jwt_secret() -> str:
+    """
+    Resolve JWT signing key from environment.
+    Fails safely across all environments if JWT_SECRET_KEY is missing, empty, too short (<32 chars),
+    or set to a known/obvious placeholder.
+    Never falls back to a hardcoded, default, or predictable secret.
+    Never outputs the actual secret in logs or error messages.
+    """
+    raw = os.getenv("JWT_SECRET_KEY", "").strip()
+    if not raw:
+        raise RuntimeError(
+            "Critical Configuration Error: JWT_SECRET_KEY is missing or empty. "
+            "A cryptographically strong secret (minimum 32 characters) must be configured in environment variables."
+        )
+
+    lowered = raw.lower()
+    if (
+        lowered in INSECURE_JWT_PLACEHOLDERS
+        or lowered.startswith("replace_")
+        or lowered.startswith("your_")
+        or lowered.startswith("change_me")
+        or lowered.startswith("placeholder")
+        or "replace_with_" in lowered
+        or "change_in_production" in lowered
+    ):
+        raise RuntimeError(
+            "Critical Configuration Error: JWT_SECRET_KEY is set to an insecure default or placeholder value. "
+            "Generate a unique, cryptographically random secret (minimum 32 characters) before starting the application."
+        )
+
+    if len(raw) < 32:
+        raise RuntimeError(
+            f"Critical Configuration Error: JWT_SECRET_KEY is too short ({len(raw)} characters). "
+            "A minimum of 32 characters is required for secure HMAC-SHA256 signing."
+        )
+
+    return raw
+
+
+JWT_SECRET_KEY = _resolve_jwt_secret()
 JWT_ALGORITHM = "HS256"
 JWT_ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "480"))  # 8 hours
 
@@ -405,18 +538,19 @@ SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
 SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", SMTP_USER or "noreply@viorabills.com").strip()
 SMTP_FROM_NAME = os.getenv("SMTP_FROM_NAME", "Viora Bills").strip()
 SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").lower() in ("true", "1", "yes")
-ALLOW_DEV_OTP_PREVIEW = os.getenv("ALLOW_DEV_OTP_PREVIEW", "true").lower() in ("true", "1", "yes")
-ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower().strip()
+ALLOW_DEV_OTP_PREVIEW = os.getenv("ALLOW_DEV_OTP_PREVIEW", "false").lower().strip() in ("true", "1", "yes")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "").lower().strip()
 
 
 def is_dev_otp_allowed() -> bool:
     """
-    Returns True only if development preview of OTP is explicitly enabled
-    AND the environment is NOT production. Never leaks OTPs in production.
+    Returns True ONLY when ALLOW_DEV_OTP_PREVIEW is explicitly enabled AND
+    ENVIRONMENT is explicitly set to 'development' or 'local'.
+    Never leaks OTPs when unset, in staging, or in production.
     """
-    env = os.getenv("ENVIRONMENT", "development").lower().strip()
-    dev_preview = os.getenv("ALLOW_DEV_OTP_PREVIEW", "true").lower() in ("true", "1", "yes")
-    return dev_preview and env != "production"
+    env = os.getenv("ENVIRONMENT", "").lower().strip()
+    dev_preview = os.getenv("ALLOW_DEV_OTP_PREVIEW", "false").lower().strip() in ("true", "1", "yes")
+    return dev_preview and env in ("development", "local")
 
 
 def get_smtp_config() -> dict:
@@ -962,7 +1096,15 @@ class OrderCancelAction(BaseModel):
 
 class InvoiceItemCreate(BaseModel):
     product_id: str
-    quantity: int = Field(gt=0)
+    quantity: float = Field(gt=0)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity_precision(cls, v):
+        try:
+            return qty_float(v)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class InvoiceCreate(BaseModel):
@@ -987,6 +1129,8 @@ class PaymentCreate(BaseModel):
     cheque_date: Optional[str] = None
     # UPI / Bank transfer verification flag
     is_verified: Optional[bool] = None
+    # Backend idempotency key
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 class PaymentStatusUpdate(BaseModel):
@@ -1005,6 +1149,7 @@ class CardPaymentVerify(BaseModel):
     payment_id: str
     signature: str
     amount: Optional[float] = Field(default=None, gt=0)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 class CompanySettingsUpdate(BaseModel):
@@ -1230,83 +1375,83 @@ def require_customer_or_staff_or_admin(current_user: dict = Depends(get_current_
 
 
 def bootstrap_users() -> None:
-    """Safe bootstrap of initial Admin, Staff, and Customer accounts if not existing."""
+    """
+    Safe bootstrap of initial Admin account when ADMIN_EMAIL and ADMIN_PASSWORD are
+    explicitly configured in environment variables.
+    Never overwrites existing users or passwords, and never creates hardcoded demo accounts
+    unless SEED_DEMO_USERS=true in a local/development environment with explicit credentials.
+    """
     try:
-        admin_email = os.getenv("ADMIN_EMAIL", "capra6xymovshubham@viva-technology.org").strip().lower()
-        admin_password = os.getenv("ADMIN_PASSWORD", "Admin@12345")
-        admin_name = os.getenv("ADMIN_NAME", "Shubham Kamble")
-
         now_str = datetime.now(timezone.utc).isoformat()
-        existing_admin = users_collection.find_one({"email": admin_email})
-        if not existing_admin:
-            hashed_admin = password_hasher.hash(admin_password)
-            admin_doc = {
-                "full_name": admin_name,
-                "email": admin_email,
-                "password_hash": hashed_admin,
-                "role": "admin",
-                "is_active": True,
-                "created_at": now_str,
-                "updated_at": now_str,
-            }
-            users_collection.insert_one(admin_doc)
+        admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+        admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
+        admin_name = os.getenv("ADMIN_NAME", "System Administrator").strip()
 
-        # Staff user: Harshada Kamble
-        staff_email = "harshadakamble1985@gmail.com"
-        existing_staff = users_collection.find_one({"email": staff_email})
-        if not existing_staff:
-            hashed_staff = password_hasher.hash("Harshada@12345")
-            staff_doc = {
-                "full_name": "Harshada Kamble",
-                "email": staff_email,
-                "password_hash": hashed_staff,
-                "role": "staff",
-                "is_active": True,
-                "created_at": now_str,
-                "updated_at": now_str,
-            }
-            users_collection.insert_one(staff_doc)
-
-        # Customer & Customer user: Shubham Kamble
-        cust_email = "shubhamkamble290505@gmail.com"
-        sample_cust = customers_collection.find_one({"email": cust_email})
-        if not sample_cust:
-            sample_cust_doc = {
-                "name": "Shubham Kamble",
-                "business_name": "svk",
-                "email": cust_email,
-                "phone": "9867294278",
-                "address": "Goregaon",
-                "state": "Maharashtra",
-                "state_code": "27",
-                "pincode": "400104",
-                "created_at": now_str,
-                "updated_at": now_str,
-            }
-            c_res = customers_collection.insert_one(sample_cust_doc)
-            cust_id = str(c_res.inserted_id)
+        if admin_email and admin_password:
+            existing_admin = users_collection.find_one({"email": admin_email})
+            if not existing_admin:
+                hashed_admin = password_hasher.hash(admin_password)
+                users_collection.insert_one({
+                    "full_name": admin_name or "System Administrator",
+                    "email": admin_email,
+                    "password_hash": hashed_admin,
+                    "role": "admin",
+                    "is_active": True,
+                    "token_version": 1,
+                    "created_at": now_str,
+                    "updated_at": now_str,
+                })
         else:
-            cust_id = str(sample_cust["_id"])
+            if users_collection.count_documents({"role": "admin", "is_active": True}) == 0:
+                logger.warning(
+                    "[SECURITY] No active admin user found and ADMIN_EMAIL/ADMIN_PASSWORD are not configured."
+                )
 
-        existing_cust_user = users_collection.find_one({"email": cust_email})
-        if not existing_cust_user:
-            hashed_cust = password_hasher.hash("Customer@12345")
-            cust_user_doc = {
-                "full_name": "Shubham Kamble",
-                "email": cust_email,
-                "password_hash": hashed_cust,
-                "role": "customer",
-                "customer_id": cust_id,
-                "is_active": True,
-                "created_at": now_str,
-                "updated_at": now_str,
-            }
-            users_collection.insert_one(cust_user_doc)
-        elif not existing_cust_user.get("customer_id"):
-            users_collection.update_one(
-                {"_id": existing_cust_user["_id"]},
-                {"$set": {"customer_id": cust_id, "role": "customer", "full_name": "Shubham Kamble"}},
-            )
+        # Optional demo user seeding: disabled by default; requires explicit opt-in
+        env = os.getenv("ENVIRONMENT", "").lower().strip()
+        seed_demo = os.getenv("SEED_DEMO_USERS", "false").lower().strip() in ("true", "1", "yes")
+        if seed_demo and env in ("development", "local"):
+            demo_staff_email = os.getenv("DEMO_STAFF_EMAIL", "").strip().lower()
+            demo_staff_pass = os.getenv("DEMO_STAFF_PASSWORD", "").strip()
+            if demo_staff_email and demo_staff_pass and not users_collection.find_one({"email": demo_staff_email}):
+                users_collection.insert_one({
+                    "full_name": os.getenv("DEMO_STAFF_NAME", "Demo Staff").strip(),
+                    "email": demo_staff_email,
+                    "password_hash": password_hasher.hash(demo_staff_pass),
+                    "role": "staff",
+                    "is_active": True,
+                    "token_version": 1,
+                    "created_at": now_str,
+                    "updated_at": now_str,
+                })
+
+            demo_cust_email = os.getenv("DEMO_CUSTOMER_EMAIL", "").strip().lower()
+            demo_cust_pass = os.getenv("DEMO_CUSTOMER_PASSWORD", "").strip()
+            if demo_cust_email and demo_cust_pass:
+                sample_cust = customers_collection.find_one({"email": demo_cust_email})
+                if not sample_cust:
+                    c_res = customers_collection.insert_one({
+                        "name": os.getenv("DEMO_CUSTOMER_NAME", "Demo Customer").strip(),
+                        "email": demo_cust_email,
+                        "state": "Maharashtra",
+                        "created_at": now_str,
+                        "updated_at": now_str,
+                    })
+                    cust_id = str(c_res.inserted_id)
+                else:
+                    cust_id = str(sample_cust["_id"])
+                if not users_collection.find_one({"email": demo_cust_email}):
+                    users_collection.insert_one({
+                        "full_name": os.getenv("DEMO_CUSTOMER_NAME", "Demo Customer").strip(),
+                        "email": demo_cust_email,
+                        "password_hash": password_hasher.hash(demo_cust_pass),
+                        "role": "customer",
+                        "customer_id": cust_id,
+                        "is_active": True,
+                        "token_version": 1,
+                        "created_at": now_str,
+                        "updated_at": now_str,
+                    })
     except Exception as e:
         print(f"[SECURITY] User bootstrap notice: {e}")
 
@@ -1475,15 +1620,208 @@ _locks_mutex = threading.Lock()
 
 
 def get_invoice_lock(invoice_id: str) -> threading.Lock:
-    """Thread-safe acquisition of a per-invoice synchronization lock to prevent payment race conditions."""
+    """In-process per-invoice synchronization lock (paired with MongoDB atomic lease lock)."""
     with _locks_mutex:
         return _invoice_locks[str(invoice_id)]
+
+
+def acquire_invoice_db_lock(invoice_object_id: ObjectId, timeout_seconds: float = 3.0, lease_seconds: float = 10.0) -> str:
+    """
+    Acquire a cross-worker, database-level atomic lease lock on the invoice document
+    using MongoDB's single-document atomic `find_one_and_update`.
+    Safe on both standalone MongoDB and replica sets.
+    """
+    lock_token = secrets.token_hex(16)
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        lease_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+        doc = invoices_collection.find_one_and_update(
+            {
+                "_id": invoice_object_id,
+                "$or": [
+                    {"payment_lock_until": {"$exists": False}},
+                    {"payment_lock_until": None},
+                    {"payment_lock_until": {"$lt": now_iso}},
+                ],
+            },
+            {
+                "$set": {
+                    "payment_lock_until": lease_iso,
+                    "payment_lock_owner": lock_token,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc is not None:
+            return lock_token
+        if invoices_collection.find_one({"_id": invoice_object_id}, {"_id": 1}) is None:
+            raise HTTPException(status_code=404, detail="Invoice not found.")
+        time.sleep(0.02)
+    raise HTTPException(
+        status_code=409,
+        detail="Another payment operation is currently in progress for this invoice. Please retry.",
+    )
+
+
+def release_invoice_db_lock(invoice_object_id: ObjectId, lock_token: str) -> None:
+    """Release the MongoDB atomic lease lock if still owned by this request."""
+    try:
+        invoices_collection.update_one(
+            {"_id": invoice_object_id, "payment_lock_owner": lock_token},
+            {"$unset": {"payment_lock_until": "", "payment_lock_owner": ""}},
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to release invoice DB lock for {invoice_object_id}: {exc}")
+
+
+RECEIVED_PAYMENT_STATUSES = {"SUCCESS", "CLEARED"}
+COMMITTED_PAYMENT_STATUSES = {"SUCCESS", "CLEARED", "PENDING", "PENDING_VERIFICATION"}
+
+
+def compute_invoice_commitments(invoice_object_id: ObjectId, exclude_payment_id: Optional[ObjectId] = None) -> dict:
+    """
+    Compute authoritative Decimal totals from invoices_collection and payments_collection:
+    - total_amount: invoice total
+    - received_total: sum of SUCCESS / CLEARED payments
+    - pending_total: sum of PENDING / PENDING_VERIFICATION commitments
+    - committed_total: received_total + pending_total
+    - available_for_commitment: max(0.00, total_amount - committed_total)
+    """
+    invoice = invoices_collection.find_one({"_id": invoice_object_id})
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    total_amount = round_money(invoice.get("total_amount", 0))
+    all_payments = list(payments_collection.find({"invoice_id": str(invoice_object_id)}))
+
+    received_total = MONEY_ZERO
+    pending_total = MONEY_ZERO
+    for p in all_payments:
+        if exclude_payment_id is not None and p.get("_id") == exclude_payment_id:
+            continue
+        st = (p.get("status") or "SUCCESS").upper()
+        amt = round_money(p.get("amount", 0))
+        if st in RECEIVED_PAYMENT_STATUSES:
+            received_total += amt
+        elif st in {"PENDING", "PENDING_VERIFICATION"}:
+            pending_total += amt
+
+    received_total = round_money(received_total)
+    pending_total = round_money(pending_total)
+    committed_total = round_money(received_total + pending_total)
+    available_for_commitment = round_money(total_amount - committed_total)
+    if available_for_commitment < MONEY_ZERO:
+        available_for_commitment = MONEY_ZERO
+
+    return {
+        "invoice": invoice,
+        "total_amount": total_amount,
+        "received_total": received_total,
+        "pending_total": pending_total,
+        "committed_total": committed_total,
+        "available_for_commitment": available_for_commitment,
+    }
+
+
+def compute_payment_request_hash(endpoint: str, payload_dict: dict) -> str:
+    canonical = json.dumps({"endpoint": endpoint, "payload": payload_dict}, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def claim_idempotency_key(
+    idempotency_key: Optional[str],
+    endpoint: str,
+    payload_dict: dict,
+    wait_seconds: float = 2.5,
+) -> tuple[Optional[str], Optional[JSONResponse]]:
+    """
+    Database-backed idempotency guard across workers.
+    Returns (clean_key, cached_response_if_duplicate).
+    """
+    if not idempotency_key or not idempotency_key.strip():
+        return None, None
+    clean_key = idempotency_key.strip()
+    if len(clean_key) > 128:
+        raise HTTPException(status_code=422, detail="Idempotency-Key must be at most 128 characters.")
+
+    req_hash = compute_payment_request_hash(endpoint, payload_dict)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        payment_idempotency_collection.insert_one({
+            "key": clean_key,
+            "endpoint": endpoint,
+            "request_hash": req_hash,
+            "status": "IN_PROGRESS",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
+        return clean_key, None
+    except DuplicateKeyError:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            existing = payment_idempotency_collection.find_one({"key": clean_key})
+            if not existing:
+                # Previous failed attempt aborted and deleted the claim; retry claiming once
+                try:
+                    payment_idempotency_collection.insert_one({
+                        "key": clean_key,
+                        "endpoint": endpoint,
+                        "request_hash": req_hash,
+                        "status": "IN_PROGRESS",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    })
+                    return clean_key, None
+                except DuplicateKeyError:
+                    continue
+            if existing.get("request_hash") != req_hash:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key has already been used with different payment details.",
+                )
+            if existing.get("status") == "COMPLETED":
+                return clean_key, JSONResponse(
+                    content=existing["response_payload"],
+                    status_code=existing.get("status_code", 201),
+                )
+            if time.monotonic() >= deadline:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A payment request with this idempotency key is already in progress.",
+                )
+            time.sleep(0.03)
+
+
+def complete_idempotency_key(clean_key: Optional[str], status_code: int, response_payload: dict) -> None:
+    if not clean_key:
+        return
+    payment_idempotency_collection.update_one(
+        {"key": clean_key},
+        {
+            "$set": {
+                "status": "COMPLETED",
+                "status_code": status_code,
+                "response_payload": response_payload,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+
+
+def abort_idempotency_key(clean_key: Optional[str]) -> None:
+    if not clean_key:
+        return
+    try:
+        payment_idempotency_collection.delete_one({"key": clean_key, "status": "IN_PROGRESS"})
+    except Exception:
+        pass
 
 
 def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[dict]:
     """
     Recalculates an invoice's total paid amount, outstanding balance, and status
-    based on verified and cleared payments in payments_collection.
+    using Decimal + ROUND_HALF_UP based on verified and cleared payments.
 
     Accounting Rules:
     - Successfully received payments: status in ["SUCCESS", "CLEARED"]
@@ -1494,36 +1832,40 @@ def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[
     if not invoice:
         return None
 
-    total_amount = round(float(invoice.get("total_amount", 0)), 2)
+    total_amount_dec = round_money(invoice.get("total_amount", 0))
     inv_str_id = str(invoice_object_id)
 
-    # Query all payments for this invoice
     all_payments = list(payments_collection.find({"invoice_id": inv_str_id}).sort("created_at", 1))
 
-    total_paid = 0.0
+    total_paid_dec = MONEY_ZERO
     successful_payments = []
     for p in all_payments:
         st = p.get("status", "SUCCESS")
         if st in ["SUCCESS", "CLEARED"]:
-            amt = round(float(p.get("amount", 0)), 2)
-            total_paid += amt
+            amt_dec = round_money(p.get("amount", 0))
+            total_paid_dec += amt_dec
             method = p.get("payment_method") or "Not Recorded"
             successful_payments.append({
                 "id": str(p["_id"]),
                 "payment_method": method,
-                "amount": amt,
+                "amount": float(amt_dec),
                 "payment_date": p.get("payment_date") or str(p.get("created_at", ""))[:10],
                 "reference": p.get("reference") or p.get("transaction_id") or "—",
                 "receipt_number": p.get("receipt_number") or "",
                 "status": st,
             })
 
-    total_paid = round(total_paid, 2)
-    balance_due = max(0.0, round(total_amount - total_paid, 2))
+    total_paid_dec = round_money(total_paid_dec)
+    balance_due_dec = round_money(total_amount_dec - total_paid_dec)
+    if balance_due_dec < MONEY_ZERO:
+        balance_due_dec = MONEY_ZERO
 
-    if balance_due <= 0:
+    total_paid = float(total_paid_dec)
+    balance_due = float(balance_due_dec)
+
+    if balance_due_dec <= MONEY_ZERO:
         new_status = "PAID"
-    elif total_paid > 0:
+    elif total_paid_dec > MONEY_ZERO:
         new_status = "PARTIALLY_PAID"
     else:
         new_status = "UNPAID"
@@ -1639,127 +1981,13 @@ def calculate_invoice_taxes(
     place_of_supply: str,
     company_state: str,
 ) -> dict:
-    """Centralized GST calculation engine supporting intra-state, interstate, multi-rates, and discounts."""
-    pos_clean = (place_of_supply or "").strip()
-    c_state_clean = (company_state or "").strip()
-    is_intra_state = (pos_clean.lower() == c_state_clean.lower()) if (pos_clean and c_state_clean) else True
-    supply_type = "Intra-State" if is_intra_state else "Inter-State"
-
-    subtotal = round(sum(it["unit_price"] * it["quantity"] for it in items_raw), 2)
-    discount = round(min(discount, subtotal), 2)
-    taxable_amount = round(subtotal - discount, 2)
-
-    invoice_items = []
-    accumulated_discount = 0.0
-    num_items = len(items_raw)
-
-    for i, it in enumerate(items_raw):
-        line_subtotal = round(it["unit_price"] * it["quantity"], 2)
-        if subtotal > 0 and discount > 0:
-            if i == num_items - 1:
-                line_discount = round(discount - accumulated_discount, 2)
-            else:
-                line_discount = round(discount * (line_subtotal / subtotal), 2)
-                accumulated_discount += line_discount
-        else:
-            line_discount = 0.0
-
-        line_taxable = round(line_subtotal - line_discount, 2)
-        gst_rate = float(it["gst_rate"])
-
-        if is_intra_state:
-            cgst_rate = round(gst_rate / 2.0, 2)
-            sgst_rate = round(gst_rate / 2.0, 2)
-            igst_rate = 0.0
-            line_cgst = round(line_taxable * (cgst_rate / 100.0), 2)
-            line_sgst = round(line_taxable * (sgst_rate / 100.0), 2)
-            line_igst = 0.0
-        else:
-            cgst_rate = 0.0
-            sgst_rate = 0.0
-            igst_rate = round(gst_rate, 2)
-            line_cgst = 0.0
-            line_sgst = 0.0
-            line_igst = round(line_taxable * (igst_rate / 100.0), 2)
-
-        line_gst = round(line_cgst + line_sgst + line_igst, 2)
-        line_total = round(line_taxable + line_gst, 2)
-
-        invoice_items.append({
-            "product_id": it["product_id"],
-            "product_name": it["product_name"],
-            "unit": it["unit"],
-            "quantity": it["quantity"],
-            "unit_price": it["unit_price"],
-            "gst_rate": gst_rate,
-            "subtotal": line_subtotal,
-            "discount": line_discount,
-            "taxable_amount": line_taxable,
-            "cgst_rate": cgst_rate,
-            "cgst_amount": line_cgst,
-            "sgst_rate": sgst_rate,
-            "sgst_amount": line_sgst,
-            "igst_rate": igst_rate,
-            "igst_amount": line_igst,
-            "gst_amount": line_gst,
-            "total": line_total,
-        })
-
-    total_cgst = round(sum(it["cgst_amount"] for it in invoice_items), 2)
-    total_sgst = round(sum(it["sgst_amount"] for it in invoice_items), 2)
-    total_igst = round(sum(it["igst_amount"] for it in invoice_items), 2)
-    total_gst = round(total_cgst + total_sgst + total_igst, 2)
-    total_amount = round(taxable_amount + total_gst, 2)
-
-    # Compile rate breakdown summary
-    rate_map = {}
-    for it in invoice_items:
-        r = it["gst_rate"]
-        if r not in rate_map:
-            rate_map[r] = {
-                "gst_rate": r,
-                "taxable_amount": 0.0,
-                "cgst_amount": 0.0,
-                "sgst_amount": 0.0,
-                "igst_amount": 0.0,
-                "tax_amount": 0.0,
-            }
-        rate_map[r]["taxable_amount"] = round(rate_map[r]["taxable_amount"] + it["taxable_amount"], 2)
-        rate_map[r]["cgst_amount"] = round(rate_map[r]["cgst_amount"] + it["cgst_amount"], 2)
-        rate_map[r]["sgst_amount"] = round(rate_map[r]["sgst_amount"] + it["sgst_amount"], 2)
-        rate_map[r]["igst_amount"] = round(rate_map[r]["igst_amount"] + it["igst_amount"], 2)
-        rate_map[r]["tax_amount"] = round(rate_map[r]["tax_amount"] + it["gst_amount"], 2)
-
-    rate_summary = sorted(rate_map.values(), key=lambda x: x["gst_rate"])
-
-    tax_breakdown = {
-        "supply_type": supply_type,
-        "place_of_supply": pos_clean,
-        "company_state": c_state_clean,
-        "is_intra_state": is_intra_state,
-        "subtotal": subtotal,
-        "discount": discount,
-        "taxable_amount": taxable_amount,
-        "cgst_amount": total_cgst,
-        "sgst_amount": total_sgst,
-        "igst_amount": total_igst,
-        "total_gst": total_gst,
-        "total_amount": total_amount,
-        "rate_summary": rate_summary,
-    }
-
-    return {
-        "items": invoice_items,
-        "subtotal": subtotal,
-        "discount": discount,
-        "taxable_amount": taxable_amount,
-        "cgst_amount": total_cgst,
-        "sgst_amount": total_sgst,
-        "igst_amount": total_igst,
-        "gst_amount": total_gst,
-        "total_amount": total_amount,
-        "tax_breakdown": tax_breakdown,
-    }
+    """Centralized Decimal + ROUND_HALF_UP GST calculation engine."""
+    return calculate_invoice_taxes_decimal(
+        items_raw=items_raw,
+        discount=discount,
+        place_of_supply=place_of_supply,
+        company_state=company_state,
+    )
 
 
 def generate_invoice_pdf(
@@ -1787,6 +2015,7 @@ def generate_invoice_pdf(
     body_style = ParagraphStyle(
         'InvBody',
         parent=styles['Normal'],
+        fontName=PDF_FONT_REGULAR,
         fontSize=8.5,
         leading=11.5,
         textColor=colors.HexColor('#334155'),
@@ -1992,7 +2221,8 @@ def generate_invoice_pdf(
     t_items.setStyle(TableStyle([
         ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1e293b')),
         ('TEXTCOLOR', (0,0), (-1,0), colors.white),
-        ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+        ('FONTNAME', (0,0), (-1,-1), PDF_FONT_REGULAR),
+        ('FONTNAME', (0,0), (-1,0), PDF_FONT_BOLD),
         ('FONTSIZE', (0,0), (-1,-1), 8),
         ('ALIGN', (0,0), (0,-1), 'CENTER'),
         ('ALIGN', (2,0), (-1,-1), 'RIGHT'),
@@ -2100,24 +2330,25 @@ def generate_invoice_pdf(
     inv_line_idx = num_rows - 4 if is_receipt else num_rows - 3
     t_totals = Table(totals_data, colWidths=[145, 115])
     t_totals_style = [
+        ('FONTNAME', (0,0), (-1,-1), PDF_FONT_REGULAR),
         ('ALIGN', (0,0), (0,-1), 'LEFT'),
         ('ALIGN', (1,0), (1,-1), 'RIGHT'),
         ('FONTSIZE', (0,0), (-1,-1), 8),
         ('TOPPADDING', (0,0), (-1,-1), 2.5),
         ('BOTTOMPADDING', (0,0), (-1,-1), 2.5),
         ('LINEABOVE', (0, inv_line_idx), (-1, inv_line_idx), 1, colors.HexColor('#cbd5e1')),
-        ('FONTNAME', (0, inv_line_idx), (-1, inv_line_idx), 'Helvetica-Bold'),
+        ('FONTNAME', (0, inv_line_idx), (-1, inv_line_idx), PDF_FONT_BOLD),
         ('FONTSIZE', (0, inv_line_idx), (-1, inv_line_idx), 9),
         ('LINEBELOW', (0, inv_line_idx), (-1, inv_line_idx), 1, colors.HexColor('#cbd5e1')),
         ('LINEABOVE', (0, num_rows - 1), (-1, num_rows - 1), 1, colors.HexColor('#cbd5e1')),
-        ('FONTNAME', (0, num_rows - 1), (-1, num_rows - 1), 'Helvetica-Bold'),
+        ('FONTNAME', (0, num_rows - 1), (-1, num_rows - 1), PDF_FONT_BOLD),
         ('FONTSIZE', (0, num_rows - 1), (-1, num_rows - 1), 9.5),
         ('TEXTCOLOR', (0, num_rows - 1), (-1, num_rows - 1), colors.HexColor('#dc2626') if bal_due > 0 else colors.HexColor('#16a34a')),
     ]
     if is_receipt:
         rec_line_idx = num_rows - 3
         t_totals_style.extend([
-            ('FONTNAME', (0, rec_line_idx), (-1, rec_line_idx), 'Helvetica-Bold'),
+            ('FONTNAME', (0, rec_line_idx), (-1, rec_line_idx), PDF_FONT_BOLD),
             ('TEXTCOLOR', (0, rec_line_idx), (-1, rec_line_idx), colors.HexColor('#16a34a')),
         ])
     t_totals.setStyle(TableStyle(t_totals_style))
@@ -2212,7 +2443,8 @@ def generate_invoice_pdf(
         p_table.setStyle(TableStyle([
             ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#f1f5f9')),
             ('TEXTCOLOR', (0,0), (-1,0), colors.HexColor('#0f172a')),
-            ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+            ('FONTNAME', (0,0), (-1,-1), PDF_FONT_REGULAR),
+            ('FONTNAME', (0,0), (-1,0), PDF_FONT_BOLD),
             ('FONTSIZE', (0,0), (-1,-1), 7.5),
             ('ALIGN', (0,0), (0,-1), 'LEFT'),
             ('ALIGN', (-1,0), (-1,-1), 'RIGHT'),
@@ -2283,6 +2515,7 @@ def generate_order_pdf(order: dict, customer: dict, company: dict) -> bytes:
     body_style = ParagraphStyle(
         'OrderBody',
         parent=styles['Normal'],
+        fontName=PDF_FONT_REGULAR,
         fontSize=8.5,
         leading=11.5,
         textColor=colors.HexColor('#334155'),
@@ -2415,7 +2648,8 @@ def generate_order_pdf(order: dict, customer: dict, company: dict) -> bytes:
     t_items.setStyle(TableStyle([
         ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1e293b')),
         ('TEXTCOLOR', (0,0), (-1,0), colors.white),
-        ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+        ('FONTNAME', (0,0), (-1,-1), PDF_FONT_REGULAR),
+        ('FONTNAME', (0,0), (-1,0), PDF_FONT_BOLD),
         ('FONTSIZE', (0,0), (-1,-1), 8),
         ('ALIGN', (0,0), (-1,0), 'LEFT'),
         ('ALIGN', (2,0), (-1,-1), 'RIGHT'),
@@ -2434,11 +2668,12 @@ def generate_order_pdf(order: dict, customer: dict, company: dict) -> bytes:
     ]
     t_totals = Table(totals_data, colWidths=[380, 159])
     t_totals.setStyle(TableStyle([
+        ('FONTNAME', (0,0), (-1,-1), PDF_FONT_REGULAR),
         ('ALIGN', (0,0), (0,-1), 'LEFT'),
         ('ALIGN', (1,0), (1,-1), 'RIGHT'),
         ('FONTSIZE', (0,0), (-1,-1), 8.5),
         ('PADDING', (0,0), (-1,-1), 3),
-        ('FONTNAME', (0,2), (-1,2), 'Helvetica-Bold'),
+        ('FONTNAME', (0,2), (-1,2), PDF_FONT_BOLD),
         ('FONTSIZE', (0,2), (-1,2), 9.5),
         ('TEXTCOLOR', (0,2), (-1,2), colors.HexColor('#2563eb')),
         ('LINEABOVE', (0,2), (-1,2), 1, colors.HexColor('#cbd5e1')),
@@ -3410,7 +3645,7 @@ def verify_otp_and_set_password(req: VerifyOtpAndSetPasswordRequest):
         details={"email": clean_email},
     )
 
-    return serialize_document(new_user)
+    return serialize_user(new_user)
 
 
 @app.post("/auth/register")
@@ -4089,9 +4324,10 @@ def list_customers(
         actual_skip = skip if skip is not None else (page - 1) * limit
         actual_page = (actual_skip // limit) + 1 if skip is not None else page
 
-        customers = list(
-            customers_collection.find(query).sort(sort_field, sort_order).skip(actual_skip).limit(limit)
-        )
+        cursor = customers_collection.find(query).sort(sort_field, sort_order)
+        if sort_field in ("name", "business_name", "state"):
+            cursor = cursor.collation({"locale": "en", "strength": 2})
+        customers = list(cursor.skip(actual_skip).limit(limit))
         serialized = [serialize_document(c) for c in customers]
         total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
 
@@ -4662,17 +4898,20 @@ def create_invoice(
                 "product_name": product["name"],
                 "unit": product["unit"],
                 "quantity": item.quantity,
-                "unit_price": round(float(product["price"]), 2),
-                "gst_rate": float(product["gst_rate"]),
+                "unit_price": money_float(product["price"]),
+                "gst_rate": float(to_decimal(product["gst_rate"], "gst_rate")),
             })
 
-        subtotal_check = round(sum(it["unit_price"] * it["quantity"] for it in raw_items), 2)
-        discount = round(invoice.discount, 2)
-        if discount > subtotal_check:
+        subtotal_check_dec = round_money(
+            sum(round_money(it["unit_price"]) * parse_quantity(it["quantity"]) for it in raw_items)
+        )
+        discount_dec = round_money(invoice.discount)
+        if discount_dec > subtotal_check_dec:
             raise HTTPException(
                 status_code=400,
                 detail="Discount cannot exceed the subtotal.",
             )
+        discount = float(discount_dec)
 
         # Centralized GST engine calculation
         calc = calculate_invoice_taxes(
@@ -4961,24 +5200,37 @@ class CustomerUpiSubmission(BaseModel):
     reference: str = Field(..., min_length=4, max_length=50, description="12-digit UPI UTR or bank transaction reference")
     amount: Optional[float] = Field(None, gt=0)
     notes: Optional[str] = Field(None, max_length=200)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 @app.post("/customer/invoices/{invoice_id}/submit-upi")
 def submit_customer_upi_payment(
     invoice_id: str,
     payload: CustomerUpiSubmission,
+    request: Request,
     current_user: dict = Depends(require_customer_or_staff_or_admin),
 ):
     """
     Allows a customer to submit their UPI UTR / Transaction Reference after scanning the dynamic QR code.
-    Enforces customer isolation, prevents duplicates, and records payment as PENDING_VERIFICATION.
-    The invoice balance is NOT reduced until verified by authorized staff/admin against bank statement.
+    Enforces customer isolation, idempotency, commitment limits, and records payment as PENDING_VERIFICATION.
     """
     inv_obj_id = valid_object_id(invoice_id, "invoice")
+    raw_idem_key = request.headers.get("Idempotency-Key") or payload.idempotency_key
+    clean_ref = (payload.reference or "").strip()
+    idem_payload = {
+        "invoice_id": invoice_id,
+        "reference": clean_ref,
+        "amount": str(round_money(payload.amount)) if payload.amount is not None else None,
+    }
+    idem_key, cached_resp = claim_idempotency_key(raw_idem_key, "POST:/customer/submit-upi", idem_payload)
+    if cached_resp is not None:
+        return cached_resp
+
+    db_lock_token = None
     try:
-        invoice = invoices_collection.find_one({"_id": inv_obj_id})
-        if not invoice:
-            raise HTTPException(status_code=404, detail="Invoice not found.")
+        db_lock_token = acquire_invoice_db_lock(inv_obj_id)
+        commit_info = compute_invoice_commitments(inv_obj_id)
+        invoice = commit_info["invoice"]
 
         if current_user.get("role") == "customer":
             user_cust_id = current_user.get("customer_id")
@@ -4988,18 +5240,6 @@ def submit_customer_upi_payment(
                     detail="Access forbidden: you do not have permission to pay this invoice.",
                 )
 
-        balance = round(float(invoice.get("balance_due", 0)), 2)
-        if balance <= 0:
-            raise HTTPException(status_code=400, detail="This invoice is already fully paid.")
-
-        pay_amount = round(payload.amount if payload.amount else balance, 2)
-        if pay_amount <= 0 or pay_amount > balance:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Payment amount {pay_amount:.2f} cannot exceed outstanding balance {balance:.2f}.",
-            )
-
-        clean_ref = (payload.reference or "").strip()
         if len(clean_ref) < 4:
             raise HTTPException(
                 status_code=422,
@@ -5014,6 +5254,18 @@ def submit_customer_upi_payment(
             raise HTTPException(
                 status_code=409,
                 detail=f"A payment with reference '{clean_ref}' has already been submitted or recorded.",
+            )
+
+        available_dec = commit_info["available_for_commitment"]
+        if available_dec <= MONEY_ZERO:
+            raise HTTPException(status_code=400, detail="This invoice is already fully paid or fully committed.")
+
+        pay_amount_dec = round_money(payload.amount) if payload.amount else available_dec
+        pay_amount = float(pay_amount_dec)
+        if pay_amount_dec <= MONEY_ZERO or pay_amount_dec > available_dec:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Payment amount {pay_amount_dec:.2f} cannot exceed available balance {available_dec:.2f}.",
             )
 
         now_dt = datetime.now(timezone.utc)
@@ -5056,6 +5308,8 @@ def submit_customer_upi_payment(
             "created_at": now_dt.isoformat(),
             "updated_at": now_dt.isoformat(),
         }
+        if idem_key:
+            payment_doc["idempotency_key"] = idem_key
 
         res = payments_collection.insert_one(payment_doc)
         updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
@@ -5083,15 +5337,22 @@ def submit_customer_upi_payment(
 
         safe_p = serialize_document(payment_doc)
         safe_p["id"] = str(res.inserted_id)
-        return {
+        resp_body = {
             "message": f"UPI transaction reference '{clean_ref}' submitted successfully. Your payment is PENDING verification by our accounts team.",
             "payment": safe_p,
             "invoice": updated_invoice,
         }
+        complete_idempotency_key(idem_key, 200, resp_body)
+        return resp_body
     except HTTPException:
+        abort_idempotency_key(idem_key)
         raise
     except PyMongoError:
+        abort_idempotency_key(idem_key)
         raise HTTPException(status_code=503, detail="Database operation failed while submitting UPI reference.")
+    finally:
+        if db_lock_token:
+            release_invoice_db_lock(inv_obj_id, db_lock_token)
 
 
 class CustomerCardSubmission(BaseModel):
@@ -5101,25 +5362,38 @@ class CustomerCardSubmission(BaseModel):
     expiry: str = Field(..., min_length=3, max_length=7)
     cvv: Optional[str] = Field(None, max_length=4)
     notes: Optional[str] = Field(None, max_length=200)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 @app.post("/customer/invoices/{invoice_id}/submit-card")
 def submit_customer_card_payment(
     invoice_id: str,
     payload: CustomerCardSubmission,
+    request: Request,
     current_user: dict = Depends(require_customer_or_staff_or_admin),
 ):
     """
     Allows a customer to submit their credit/debit card payment details.
-    Enforces customer isolation, validates outstanding balance, extracts masked card info
-    (only card_last4 and card_network are stored for strict PCI DSS compliance - no raw PAN or CVV is persisted),
-    generates receipt number, and records payment as PENDING_VERIFICATION.
+    Enforces customer isolation, idempotency, commitment limits, and masked card storage.
     """
     inv_obj_id = valid_object_id(invoice_id, "invoice")
+    raw_idem_key = request.headers.get("Idempotency-Key") or payload.idempotency_key
+    clean_pan_for_hash = re.sub(r"\D", "", payload.card_number or "")
+    idem_payload = {
+        "invoice_id": invoice_id,
+        "amount": str(round_money(payload.amount)) if payload.amount is not None else None,
+        "card_last4": clean_pan_for_hash[-4:] if len(clean_pan_for_hash) >= 4 else "",
+        "card_holder": (payload.card_holder or "").strip(),
+    }
+    idem_key, cached_resp = claim_idempotency_key(raw_idem_key, "POST:/customer/submit-card", idem_payload)
+    if cached_resp is not None:
+        return cached_resp
+
+    db_lock_token = None
     try:
-        invoice = invoices_collection.find_one({"_id": inv_obj_id})
-        if not invoice:
-            raise HTTPException(status_code=404, detail="Invoice not found.")
+        db_lock_token = acquire_invoice_db_lock(inv_obj_id)
+        commit_info = compute_invoice_commitments(inv_obj_id)
+        invoice = commit_info["invoice"]
 
         if current_user.get("role") == "customer":
             user_cust_id = current_user.get("customer_id")
@@ -5129,18 +5403,19 @@ def submit_customer_card_payment(
                     detail="Access forbidden: you do not have permission to pay this invoice.",
                 )
 
-        balance = round(float(invoice.get("balance_due", 0)), 2)
-        if balance <= 0:
-            raise HTTPException(status_code=400, detail="This invoice is already fully paid.")
+        available_dec = commit_info["available_for_commitment"]
+        if available_dec <= MONEY_ZERO:
+            raise HTTPException(status_code=400, detail="This invoice is already fully paid or fully committed.")
 
-        pay_amount = round(payload.amount if payload.amount else balance, 2)
-        if pay_amount <= 0 or pay_amount > balance:
+        pay_amount_dec = round_money(payload.amount) if payload.amount else available_dec
+        pay_amount = float(pay_amount_dec)
+        if pay_amount_dec <= MONEY_ZERO or pay_amount_dec > available_dec:
             raise HTTPException(
                 status_code=400,
-                detail=f"Payment amount {pay_amount:.2f} cannot exceed outstanding balance {balance:.2f}.",
+                detail=f"Payment amount {pay_amount_dec:.2f} cannot exceed available balance {available_dec:.2f}.",
             )
 
-        clean_pan = re.sub(r"\D", "", payload.card_number or "")
+        clean_pan = clean_pan_for_hash
         if len(clean_pan) < 12 or len(clean_pan) > 19:
             raise HTTPException(
                 status_code=422,
@@ -5210,6 +5485,8 @@ def submit_customer_card_payment(
             "created_at": now_dt.isoformat(),
             "updated_at": now_dt.isoformat(),
         }
+        if idem_key:
+            payment_doc["idempotency_key"] = idem_key
 
         res = payments_collection.insert_one(payment_doc)
         updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
@@ -5239,15 +5516,22 @@ def submit_customer_card_payment(
 
         safe_p = serialize_document(payment_doc)
         safe_p["id"] = str(res.inserted_id)
-        return {
+        resp_body = {
             "message": f"Card payment of ₹{pay_amount:,.2f} ({card_network} ending in {card_last4}) submitted successfully. Your payment is PENDING verification by our accounts team.",
             "payment": safe_p,
             "invoice": updated_invoice,
         }
+        complete_idempotency_key(idem_key, 200, resp_body)
+        return resp_body
     except HTTPException:
+        abort_idempotency_key(idem_key)
         raise
     except PyMongoError:
+        abort_idempotency_key(idem_key)
         raise HTTPException(status_code=503, detail="Database operation failed while submitting card payment.")
+    finally:
+        if db_lock_token:
+            release_invoice_db_lock(inv_obj_id, db_lock_token)
 
 
 class UpiSimulationPayload(BaseModel):
@@ -5327,37 +5611,54 @@ def download_invoice_pdf(
 def create_payment(
     payment: PaymentCreate,
     background_tasks: BackgroundTasks,
+    request: Request,
     current_user: dict = Depends(require_staff_or_admin),
 ):
     invoice_object_id = valid_object_id(payment.invoice_id, "invoice")
-    amount = round(float(payment.amount), 2)
+    amount_dec = round_money(payment.amount)
+    amount = float(amount_dec)
     payment_method = payment.payment_method.strip()
 
     if not payment_method:
         raise HTTPException(status_code=422, detail="Payment method cannot be empty.")
 
+    raw_idem_key = request.headers.get("Idempotency-Key") or payment.idempotency_key
+    clean_ref = clean_optional(payment.reference)
+    idem_payload = {
+        "invoice_id": payment.invoice_id,
+        "amount": str(amount_dec),
+        "payment_method": payment_method.upper(),
+        "reference": clean_ref,
+        "cheque_number": clean_optional(payment.cheque_number),
+        "bank_name": clean_optional(payment.bank_name),
+        "cheque_date": clean_optional(payment.cheque_date),
+        "payment_date": clean_optional(payment.payment_date),
+    }
+    idem_key, cached_resp = claim_idempotency_key(raw_idem_key, "POST:/payments", idem_payload)
+    if cached_resp is not None:
+        return cached_resp
+
     inv_lock = get_invoice_lock(str(invoice_object_id))
-    with inv_lock:
-        try:
-            invoice = invoices_collection.find_one({"_id": invoice_object_id})
-            if invoice is None:
-                raise HTTPException(status_code=404, detail="Invoice not found.")
+    db_lock_token = None
+    try:
+        with inv_lock:
+            db_lock_token = acquire_invoice_db_lock(invoice_object_id)
+            commit_info = compute_invoice_commitments(invoice_object_id)
+            invoice = commit_info["invoice"]
+            available_dec = commit_info["available_for_commitment"]
 
-            balance_due = round(float(invoice.get("balance_due", 0)), 2)
-
-            if balance_due <= 0:
+            if available_dec <= MONEY_ZERO:
                 raise HTTPException(
                     status_code=400,
-                    detail="This invoice is already fully paid.",
+                    detail="This invoice is already fully paid or fully committed by pending payments.",
                 )
-            if amount > balance_due:
+            if amount_dec > available_dec:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Payment exceeds the outstanding balance of {balance_due:.2f}.",
+                    detail=f"Payment exceeds the outstanding balance of {available_dec:.2f} (available after pending commitments).",
                 )
 
             # Prevent duplicate UPI transaction references
-            clean_ref = clean_optional(payment.reference)
             norm_method = payment_method.upper()
             if "UPI" in norm_method and clean_ref:
                 existing_upi = payments_collection.find_one({
@@ -5435,6 +5736,8 @@ def create_payment(
                 "created_at": now_dt.isoformat(),
                 "updated_at": now_dt.isoformat(),
             }
+            if idem_key:
+                payment_document["idempotency_key"] = idem_key
 
             result = payments_collection.insert_one(payment_document)
 
@@ -5452,13 +5755,21 @@ def create_payment(
                     "customer_name": customer_name,
                 },
             )
+            if cust_id:
+                create_notification(
+                    title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
+                    message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
+                    recipient_role="customer",
+                    customer_id=str(cust_id),
+                    notification_type="payment",
+                    link="/customer/payments",
+                )
             create_notification(
                 title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
                 message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
                 recipient_role="admin",
-                customer_id=str(cust_id) if cust_id else None,
                 notification_type="payment",
-                link="/customer/payments",
+                link="/payments",
             )
 
             # Synchronize invoice paid amounts and balance due according to verified payments
@@ -5473,25 +5784,32 @@ def create_payment(
             if status in ("SUCCESS", "CLEARED"):
                 background_tasks.add_task(dispatch_payment_receipt_email, str(result.inserted_id))
 
-            return {
+            response_body = {
                 "message": "Payment recorded successfully.",
                 "payment": safe_payment,
                 "invoice": {
                     "id": payment.invoice_id,
-                    "total_amount": float(updated_invoice["total_amount"]),
-                    "amount_paid": float(updated_invoice.get("amount_paid", 0)),
-                    "balance_due": float(updated_invoice.get("balance_due", 0)),
+                    "total_amount": money_float(updated_invoice["total_amount"]),
+                    "amount_paid": money_float(updated_invoice.get("amount_paid", 0)),
+                    "balance_due": money_float(updated_invoice.get("balance_due", 0)),
                     "status": updated_invoice.get("status", "UNPAID"),
                 },
             }
+            complete_idempotency_key(idem_key, 201, response_body)
+            return response_body
 
-        except HTTPException:
-            raise
-        except PyMongoError:
-            raise HTTPException(
-                status_code=503,
-                detail="Database operation failed while recording the payment.",
-            )
+    except HTTPException:
+        abort_idempotency_key(idem_key)
+        raise
+    except PyMongoError:
+        abort_idempotency_key(idem_key)
+        raise HTTPException(
+            status_code=503,
+            detail="Database operation failed while recording the payment.",
+        )
+    finally:
+        if db_lock_token:
+            release_invoice_db_lock(invoice_object_id, db_lock_token)
 
 
 @app.patch("/payments/{payment_id}/status")
@@ -5504,7 +5822,7 @@ def update_payment_status(
     """
     Transition a payment's status (e.g. Cheque: PENDING -> CLEARED, BOUNCED, CANCELLED;
     UPI: PENDING_VERIFICATION -> SUCCESS, FAILED).
-    Updates invoice balance atomically.
+    Revalidates invoice balance under a MongoDB atomic lock before clearing/confirming.
     """
     pay_obj_id = valid_object_id(payment_id, "payment")
     new_status = status_update.new_status.strip().upper()
@@ -5515,54 +5833,102 @@ def update_payment_status(
             detail=f"Invalid status '{new_status}'. Must be one of: {', '.join(sorted(valid_statuses))}",
         )
 
+    db_lock_token = None
+    inv_obj_id = None
     try:
         payment = payments_collection.find_one({"_id": pay_obj_id})
         if not payment:
             raise HTTPException(status_code=404, detail="Payment record not found.")
 
-        old_status = payment.get("status", "SUCCESS")
+        old_status = (payment.get("status") or "SUCCESS").upper()
         if old_status == new_status:
             return {
                 "message": f"Payment is already in status '{new_status}'.",
                 "payment": serialize_document(payment),
             }
 
-        now_iso = datetime.now(timezone.utc).isoformat()
-        history_entry = {
-            "from_status": old_status,
-            "to_status": new_status,
-            "changed_by": current_user.get("email"),
-            "changed_at": now_iso,
-            "reason": clean_optional(status_update.reason),
-        }
-
-        update_fields: dict[str, Any] = {
-            "status": new_status,
-            "updated_at": now_iso,
-        }
-        if new_status == "CLEARED":
-            update_fields["cleared_at"] = now_iso
-        elif new_status == "BOUNCED":
-            update_fields["bounced_at"] = now_iso
-            update_fields["bounce_reason"] = clean_optional(status_update.reason)
-
-        payments_collection.update_one(
-            {"_id": pay_obj_id},
-            {
-                "$set": update_fields,
-                "$push": {"status_history": history_entry},
-            },
-        )
-
-        # Recalculate invoice outstanding balance and payment status
         invoice_str_id = payment.get("invoice_id")
-        updated_invoice = None
-        if invoice_str_id:
-            try:
-                inv_obj_id = valid_object_id(invoice_str_id, "invoice")
+        if invoice_str_id and ObjectId.is_valid(invoice_str_id):
+            inv_obj_id = ObjectId(invoice_str_id)
+            inv_lock = get_invoice_lock(invoice_str_id)
+            with inv_lock:
+                db_lock_token = acquire_invoice_db_lock(inv_obj_id)
+                # Re-fetch payment inside lock
+                payment = payments_collection.find_one({"_id": pay_obj_id})
+                old_status = (payment.get("status") or "SUCCESS").upper()
+                if old_status == new_status:
+                    return {
+                        "message": f"Payment is already in status '{new_status}'.",
+                        "payment": serialize_document(payment),
+                    }
+
+                # Revalidate balance when transitioning into a received/committed status
+                pay_amount_dec = round_money(payment.get("amount", 0))
+                commit_info = compute_invoice_commitments(inv_obj_id, exclude_payment_id=pay_obj_id)
+                if new_status in RECEIVED_PAYMENT_STATUSES:
+                    if commit_info["received_total"] + pay_amount_dec > commit_info["total_amount"]:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Cannot mark payment as {new_status}: clearing ₹{pay_amount_dec:.2f} "
+                                f"would exceed invoice total ₹{commit_info['total_amount']:.2f} "
+                                f"(already received ₹{commit_info['received_total']:.2f})."
+                            ),
+                        )
+                elif new_status in {"PENDING", "PENDING_VERIFICATION"}:
+                    if commit_info["committed_total"] + pay_amount_dec > commit_info["total_amount"]:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Cannot reactivate payment: total commitments would exceed invoice total.",
+                        )
+
+                now_iso = datetime.now(timezone.utc).isoformat()
+                history_entry = {
+                    "from_status": old_status,
+                    "to_status": new_status,
+                    "changed_by": current_user.get("email"),
+                    "changed_at": now_iso,
+                    "reason": clean_optional(status_update.reason),
+                }
+
+                update_fields: dict[str, Any] = {
+                    "status": new_status,
+                    "updated_at": now_iso,
+                }
+                if new_status == "CLEARED":
+                    update_fields["cleared_at"] = now_iso
+                elif new_status == "BOUNCED":
+                    update_fields["bounced_at"] = now_iso
+                    update_fields["bounce_reason"] = clean_optional(status_update.reason)
+
+                payments_collection.update_one(
+                    {"_id": pay_obj_id},
+                    {
+                        "$set": update_fields,
+                        "$push": {"status_history": history_entry},
+                    },
+                )
                 updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
-            except Exception as e:
-                logger.warning(f"Could not recalculate invoice {invoice_str_id}: {e}")
+        else:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            history_entry = {
+                "from_status": old_status,
+                "to_status": new_status,
+                "changed_by": current_user.get("email"),
+                "changed_at": now_iso,
+                "reason": clean_optional(status_update.reason),
+            }
+            update_fields = {"status": new_status, "updated_at": now_iso}
+            if new_status == "CLEARED":
+                update_fields["cleared_at"] = now_iso
+            elif new_status == "BOUNCED":
+                update_fields["bounced_at"] = now_iso
+                update_fields["bounce_reason"] = clean_optional(status_update.reason)
+            payments_collection.update_one(
+                {"_id": pay_obj_id},
+                {"$set": update_fields, "$push": {"status_history": history_entry}},
+            )
+            updated_invoice = None
 
         saved_payment = payments_collection.find_one({"_id": pay_obj_id})
 
@@ -5582,10 +5948,18 @@ def update_payment_status(
             title=f"Payment Status: {new_status}",
             message=f"Payment {payment.get('receipt_number', payment_id)} changed from {old_status} to {new_status}.",
             recipient_role="staff",
-            customer_id=str(payment.get("customer_id")) if payment.get("customer_id") else None,
             notification_type="payment_status",
             link="/payments",
         )
+        if payment.get("customer_id"):
+            create_notification(
+                title=f"Payment Status: {new_status}",
+                message=f"Your payment {payment.get('receipt_number', payment_id)} status is now {new_status}.",
+                recipient_role="customer",
+                customer_id=str(payment.get("customer_id")),
+                notification_type="payment_status",
+                link="/customer/payments",
+            )
 
         # Automatically dispatch payment receipt PDF via email upon verification success/cleared
         if new_status in ("SUCCESS", "CLEARED"):
@@ -5600,20 +5974,58 @@ def update_payment_status(
         raise
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database operation failed while updating payment status.")
+    finally:
+        if db_lock_token and inv_obj_id is not None:
+            release_invoice_db_lock(inv_obj_id, db_lock_token)
+
+
+def get_razorpay_gateway_state() -> dict:
+    """
+    Determine Razorpay gateway configuration and mode (test vs live) without exposing secrets.
+    Detects 'rzp_test_' vs 'rzp_live_' prefixes accurately.
+    """
+    key_id = (RAZORPAY_KEY_ID or "").strip()
+    key_secret = (RAZORPAY_KEY_SECRET or "").strip()
+    placeholders = {"replace_with_test_key_id", "replace_with_live_key_id", "rzp_test_replace_with_test_key_id"}
+    is_valid_id = bool(key_id) and key_id.lower() not in placeholders and not key_id.lower().startswith("replace_")
+    is_valid_secret = bool(key_secret) and not key_secret.lower().startswith("replace_")
+    is_configured = is_valid_id and is_valid_secret
+
+    if not is_configured:
+        return {
+            "is_configured": False,
+            "gateway_name": None,
+            "key_id": None,
+            "mode": "unconfigured",
+            "is_test_mode": False,
+        }
+
+    if key_id.startswith("rzp_test_"):
+        mode = "test"
+        is_test_mode = True
+    elif key_id.startswith("rzp_live_"):
+        mode = "live"
+        is_test_mode = False
+    else:
+        mode = "custom"
+        is_test_mode = False
+
+    return {
+        "is_configured": True,
+        "gateway_name": "Razorpay",
+        "key_id": key_id,
+        "mode": mode,
+        "is_test_mode": is_test_mode,
+    }
 
 
 @app.get("/payments/card/config")
 def get_card_gateway_config(current_user: dict = Depends(require_customer_or_staff_or_admin)):
     """
-    Returns payment gateway configuration status without leaking secret credentials.
+    Returns payment gateway configuration status and mode (test/live) without leaking secrets.
     Allows frontend to dynamically show whether real card checkout is available.
     """
-    is_live = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
-    return {
-        "is_configured": is_live,
-        "gateway_name": "Razorpay" if is_live else None,
-        "key_id": RAZORPAY_KEY_ID if is_live else None,
-    }
+    return get_razorpay_gateway_state()
 
 
 @app.post("/payments/card/create-order")
@@ -5622,10 +6034,11 @@ def create_card_order(
     current_user: dict = Depends(require_customer_or_staff_or_admin),
 ):
     """
-    Creates a secure payment gateway order for card payments based on exact invoice balance.
-    Requires live gateway credentials in the server environment.
+    Creates a secure payment gateway order for card payments based on authoritative invoice commitments.
+    Requires gateway credentials in the server environment and accurately reports test vs live mode.
     """
-    if not (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET):
+    gw_state = get_razorpay_gateway_state()
+    if not gw_state["is_configured"]:
         raise HTTPException(
             status_code=503,
             detail="Online Card Payment Gateway is not configured. Please contact the administrator to set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
@@ -5633,9 +6046,8 @@ def create_card_order(
 
     inv_obj_id = valid_object_id(payload.invoice_id, "invoice")
     try:
-        invoice = invoices_collection.find_one({"_id": inv_obj_id})
-        if not invoice:
-            raise HTTPException(status_code=404, detail="Invoice not found.")
+        commit_info = compute_invoice_commitments(inv_obj_id)
+        invoice = commit_info["invoice"]
 
         # Customer isolation
         if current_user.get("role") == "customer":
@@ -5646,31 +6058,34 @@ def create_card_order(
                     detail="Access forbidden: you do not have permission to pay this invoice.",
                 )
 
-        balance = round(float(invoice.get("balance_due", 0)), 2)
-        if balance <= 0:
-            raise HTTPException(status_code=400, detail="This invoice is already fully paid.")
+        available_dec = commit_info["available_for_commitment"]
+        if available_dec <= MONEY_ZERO:
+            raise HTTPException(status_code=400, detail="This invoice is already fully paid or committed.")
 
-        order_amount = round(payload.amount if payload.amount else balance, 2)
-        if order_amount > balance:
+        order_amount_dec = round_money(payload.amount) if payload.amount else available_dec
+        if order_amount_dec <= MONEY_ZERO:
+            raise HTTPException(status_code=422, detail="Payment amount must be greater than zero.")
+        if order_amount_dec > available_dec:
             raise HTTPException(
                 status_code=400,
-                detail=f"Payment amount {order_amount:.2f} exceeds outstanding balance {balance:.2f}.",
+                detail=f"Payment amount {order_amount_dec:.2f} exceeds available balance {available_dec:.2f}.",
             )
 
-        amount_paise = int(order_amount * 100)
+        amount_paise = int((order_amount_dec * Decimal("100")).to_integral_value())
         now_ts = int(datetime.now(timezone.utc).timestamp())
 
         order_id = f"order_rzp_{payload.invoice_id[-6:]}_{now_ts}"
 
         return {
             "order_id": order_id,
-            "amount": order_amount,
+            "amount": float(order_amount_dec),
             "amount_paise": amount_paise,
             "currency": "INR",
-            "key_id": RAZORPAY_KEY_ID,
+            "key_id": gw_state["key_id"],
             "invoice_id": payload.invoice_id,
             "invoice_number": invoice.get("invoice_number", ""),
-            "is_test_mode": False,
+            "mode": gw_state["mode"],
+            "is_test_mode": gw_state["is_test_mode"],
         }
     except HTTPException:
         raise
@@ -5682,17 +6097,33 @@ def create_card_order(
 def verify_card_payment(
     payload: CardPaymentVerify,
     background_tasks: BackgroundTasks,
+    request: Request,
     current_user: dict = Depends(require_customer_or_staff_or_admin),
 ):
     """
     Verifies cryptographic signature from gateway checkout and records verified card payment.
-    Enforces idempotency to prevent duplicate transaction recording.
+    Enforces idempotency, DB-level invoice locking, and commitment validation.
     """
     inv_obj_id = valid_object_id(payload.invoice_id, "invoice")
+    raw_idem_key = request.headers.get("Idempotency-Key") or payload.idempotency_key
+    idem_payload = {
+        "invoice_id": payload.invoice_id,
+        "order_id": payload.order_id,
+        "payment_id": payload.payment_id,
+    }
+    idem_key, cached_resp = claim_idempotency_key(raw_idem_key, "POST:/payments/card/verify", idem_payload)
+    if cached_resp is not None:
+        return cached_resp
+
+    db_lock_token = None
     try:
-        invoice = invoices_collection.find_one({"_id": inv_obj_id})
-        if not invoice:
-            raise HTTPException(status_code=404, detail="Invoice not found.")
+        # 1. Cryptographic signature check
+        if not verify_razorpay_signature(payload.order_id, payload.payment_id, payload.signature):
+            raise HTTPException(status_code=400, detail="Invalid payment gateway signature. Verification failed.")
+
+        db_lock_token = acquire_invoice_db_lock(inv_obj_id)
+        commit_info = compute_invoice_commitments(inv_obj_id)
+        invoice = commit_info["invoice"]
 
         # Customer isolation
         if current_user.get("role") == "customer":
@@ -5703,23 +6134,28 @@ def verify_card_payment(
                     detail="Access forbidden: you do not have permission to pay this invoice.",
                 )
 
-        # 1. Cryptographic signature check
-        if not verify_razorpay_signature(payload.order_id, payload.payment_id, payload.signature):
-            raise HTTPException(status_code=400, detail="Invalid payment gateway signature. Verification failed.")
-
-        # 2. Idempotency check: prevent duplicate gateway payment processing
+        # 2. Gateway payment_id idempotency check
         existing = payments_collection.find_one({"gateway_payment_id": payload.payment_id})
         if existing:
-            return {
+            resp_existing = {
                 "message": "Payment has already been verified and recorded (idempotent).",
                 "payment": serialize_document(existing),
                 "invoice": serialize_document(invoice),
             }
+            complete_idempotency_key(idem_key, 200, resp_existing)
+            return resp_existing
 
-        balance = round(float(invoice.get("balance_due", 0)), 2)
-        pay_amount = round(payload.amount if payload.amount else balance, 2)
-        if pay_amount <= 0 or pay_amount > balance:
-            pay_amount = balance
+        available_dec = commit_info["available_for_commitment"]
+        if available_dec <= MONEY_ZERO:
+            raise HTTPException(status_code=400, detail="This invoice is already fully paid or committed.")
+
+        pay_amount_dec = round_money(payload.amount) if payload.amount else available_dec
+        if pay_amount_dec <= MONEY_ZERO or pay_amount_dec > available_dec:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Payment amount {pay_amount_dec:.2f} exceeds available balance {available_dec:.2f}.",
+            )
+        pay_amount = float(pay_amount_dec)
 
         now_dt = datetime.now(timezone.utc)
         receipt_number = get_next_receipt_number(now_dt)
@@ -5764,28 +6200,40 @@ def verify_card_payment(
             "created_at": now_dt.isoformat(),
             "updated_at": now_dt.isoformat(),
         }
+        if idem_key:
+            payment_doc["idempotency_key"] = idem_key
 
         res = payments_collection.insert_one(payment_doc)
         updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
         saved_payment = payments_collection.find_one({"_id": res.inserted_id})
         background_tasks.add_task(dispatch_payment_receipt_email, str(res.inserted_id))
 
-        return {
+        resp_body = {
             "message": "Card payment verified and recorded successfully.",
             "payment": serialize_document(saved_payment),
             "invoice": updated_invoice,
         }
+        complete_idempotency_key(idem_key, 200, resp_body)
+        return resp_body
     except HTTPException:
+        abort_idempotency_key(idem_key)
         raise
     except PyMongoError:
+        abort_idempotency_key(idem_key)
         raise HTTPException(status_code=503, detail="Database error during card verification.")
+    finally:
+        if db_lock_token:
+            release_invoice_db_lock(inv_obj_id, db_lock_token)
 
 
 @app.post("/payments/card/webhook")
 async def card_payment_webhook(request: Request, background_tasks: BackgroundTasks):
     """
     Receives and processes server-to-server Razorpay webhooks.
-    Validates X-Razorpay-Signature header against RAZORPAY_WEBHOOK_SECRET.
+    - Validates X-Razorpay-Signature header against RAZORPAY_WEBHOOK_SECRET.
+    - Enforces atomic idempotency via event ID and gateway_payment_id.
+    - Uses MongoDB atomic invoice lock and Decimal commitment checks to prevent overpayment.
+    - Handles payment.captured, order.paid, payment.authorized (delayed), and payment.failed events.
     """
     body = await request.body()
     webhook_sig = request.headers.get("X-Razorpay-Signature", "")
@@ -5803,35 +6251,73 @@ async def card_payment_webhook(request: Request, background_tasks: BackgroundTas
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.")
 
-    event = data.get("event")
-    event_id = data.get("id", "")
+    event = data.get("event", "")
+    event_id = data.get("id") or request.headers.get("X-Razorpay-Event-Id") or ""
 
-    # Idempotent webhook handling
+    # Atomic idempotent webhook event deduplication
     if event_id:
-        existing_wh = counters_collection.find_one({"_id": f"webhook_{event_id}"})
-        if existing_wh:
+        try:
+            counters_collection.insert_one({
+                "_id": f"webhook_{event_id}",
+                "event": event,
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except DuplicateKeyError:
             return {"status": "already_processed"}
-        counters_collection.insert_one({
-            "_id": f"webhook_{event_id}",
-            "processed_at": datetime.now(timezone.utc).isoformat(),
-        })
 
-    if event in ["payment.captured", "order.paid"]:
-        payment_entity = data.get("payload", {}).get("payment", {}).get("entity", {})
-        payment_id = payment_entity.get("id")
-        order_id = payment_entity.get("order_id")
-        notes = payment_entity.get("notes", {})
-        invoice_id = notes.get("invoice_id")
-        amount = round(float(payment_entity.get("amount", 0)) / 100.0, 2)
+    payment_entity = data.get("payload", {}).get("payment", {}).get("entity", {})
+    payment_id = payment_entity.get("id")
+    order_id = payment_entity.get("order_id")
+    notes = payment_entity.get("notes") or {}
+    invoice_id = notes.get("invoice_id")
+    raw_paise = payment_entity.get("amount", 0)
+    amount_dec = round_money(to_decimal(raw_paise, "amount") / Decimal("100"))
+    amount = money_float(amount_dec)
 
-        if invoice_id and payment_id:
-            try:
-                inv_obj_id = valid_object_id(invoice_id, "invoice")
-                existing = payments_collection.find_one({"gateway_payment_id": payment_id})
-                if not existing:
-                    inv = invoices_collection.find_one({"_id": inv_obj_id})
-                    if inv:
-                        now_dt = datetime.now(timezone.utc)
+    if event in ("payment.captured", "order.paid", "payment.authorized", "payment.failed") and invoice_id and payment_id:
+        inv_obj_id = valid_object_id(invoice_id, "invoice")
+        db_lock_token = None
+        try:
+            db_lock_token = acquire_invoice_db_lock(inv_obj_id)
+            commit_info = compute_invoice_commitments(inv_obj_id)
+            inv = commit_info["invoice"]
+            existing = payments_collection.find_one({"gateway_payment_id": payment_id})
+            now_dt = datetime.now(timezone.utc)
+
+            if event in ("payment.captured", "order.paid"):
+                if existing:
+                    old_st = (existing.get("status") or "").upper()
+                    if old_st in ("PENDING", "PENDING_VERIFICATION"):
+                        # Delayed capture reconciliation
+                        available_excluding = commit_info["available_for_commitment"] + round_money(existing.get("amount", 0))
+                        if amount_dec <= MONEY_ZERO or amount_dec > available_excluding:
+                            logger.warning(f"Webhook capture {payment_id} skipped: amount {amount_dec} exceeds available {available_excluding}")
+                        else:
+                            payments_collection.update_one(
+                                {"_id": existing["_id"]},
+                                {
+                                    "$set": {"status": "SUCCESS", "updated_at": now_dt.isoformat()},
+                                    "$push": {
+                                        "status_history": {
+                                            "from_status": old_st,
+                                            "to_status": "SUCCESS",
+                                            "changed_by": "webhook@razorpay",
+                                            "changed_at": now_dt.isoformat(),
+                                            "reason": f"Captured via webhook event {event}",
+                                        }
+                                    },
+                                },
+                            )
+                            recalculate_invoice_payment_status(inv_obj_id)
+                            background_tasks.add_task(dispatch_payment_receipt_email, str(existing["_id"]))
+                else:
+                    available_dec = commit_info["available_for_commitment"]
+                    if amount_dec <= MONEY_ZERO or amount_dec > available_dec:
+                        logger.warning(
+                            f"Webhook capture {payment_id} rejected for invoice {invoice_id}: "
+                            f"amount {amount_dec} exceeds available commitment {available_dec}"
+                        )
+                    else:
                         doc = {
                             "invoice_id": invoice_id,
                             "invoice_number": inv.get("invoice_number", ""),
@@ -5863,8 +6349,99 @@ async def card_payment_webhook(request: Request, background_tasks: BackgroundTas
                         res_insert = payments_collection.insert_one(doc)
                         recalculate_invoice_payment_status(inv_obj_id)
                         background_tasks.add_task(dispatch_payment_receipt_email, str(res_insert.inserted_id))
-            except Exception as e:
-                logger.error(f"Webhook processing error for invoice {invoice_id}: {e}")
+
+            elif event == "payment.authorized":
+                # Delayed capture: hold as PENDING_VERIFICATION commitment, never SUCCESS until captured
+                if not existing and amount_dec > MONEY_ZERO and amount_dec <= commit_info["available_for_commitment"]:
+                    doc = {
+                        "invoice_id": invoice_id,
+                        "invoice_number": inv.get("invoice_number", ""),
+                        "customer_id": str(inv["customer_id"]),
+                        "receipt_number": get_next_receipt_number(now_dt),
+                        "amount": amount,
+                        "payment_method": "Card",
+                        "status": "PENDING_VERIFICATION",
+                        "gateway_name": "razorpay",
+                        "gateway_order_id": order_id,
+                        "gateway_payment_id": payment_id,
+                        "reference": payment_id,
+                        "notes": "Authorized via Razorpay Webhook (awaiting capture)",
+                        "payment_date": now_dt.strftime("%Y-%m-%d"),
+                        "recorded_by": "webhook@razorpay",
+                        "recorded_by_name": "Razorpay Webhook",
+                        "status_history": [
+                            {
+                                "from_status": None,
+                                "to_status": "PENDING_VERIFICATION",
+                                "changed_by": "webhook@razorpay",
+                                "changed_at": now_dt.isoformat(),
+                                "reason": "Authorized via webhook; awaiting capture",
+                            }
+                        ],
+                        "created_at": now_dt.isoformat(),
+                        "updated_at": now_dt.isoformat(),
+                    }
+                    payments_collection.insert_one(doc)
+                    recalculate_invoice_payment_status(inv_obj_id)
+
+            elif event == "payment.failed":
+                if existing:
+                    old_st = (existing.get("status") or "").upper()
+                    if old_st not in ("SUCCESS", "CLEARED", "FAILED"):
+                        payments_collection.update_one(
+                            {"_id": existing["_id"]},
+                            {
+                                "$set": {"status": "FAILED", "updated_at": now_dt.isoformat()},
+                                "$push": {
+                                    "status_history": {
+                                        "from_status": old_st,
+                                        "to_status": "FAILED",
+                                        "changed_by": "webhook@razorpay",
+                                        "changed_at": now_dt.isoformat(),
+                                        "reason": "Gateway payment failed via webhook",
+                                    }
+                                },
+                            },
+                        )
+                        recalculate_invoice_payment_status(inv_obj_id)
+                else:
+                    doc = {
+                        "invoice_id": invoice_id,
+                        "invoice_number": inv.get("invoice_number", ""),
+                        "customer_id": str(inv["customer_id"]),
+                        "receipt_number": get_next_receipt_number(now_dt),
+                        "amount": amount,
+                        "payment_method": "Card",
+                        "status": "FAILED",
+                        "gateway_name": "razorpay",
+                        "gateway_order_id": order_id,
+                        "gateway_payment_id": payment_id,
+                        "reference": payment_id,
+                        "notes": "Payment failed at Razorpay gateway",
+                        "payment_date": now_dt.strftime("%Y-%m-%d"),
+                        "recorded_by": "webhook@razorpay",
+                        "recorded_by_name": "Razorpay Webhook",
+                        "status_history": [
+                            {
+                                "from_status": None,
+                                "to_status": "FAILED",
+                                "changed_by": "webhook@razorpay",
+                                "changed_at": now_dt.isoformat(),
+                                "reason": "Payment failed via webhook",
+                            }
+                        ],
+                        "created_at": now_dt.isoformat(),
+                        "updated_at": now_dt.isoformat(),
+                    }
+                    payments_collection.insert_one(doc)
+                    recalculate_invoice_payment_status(inv_obj_id)
+        except HTTPException as he:
+            logger.warning(f"Webhook HTTP warning for invoice {invoice_id}: {he.detail}")
+        except Exception as e:
+            logger.error(f"Webhook processing error for invoice {invoice_id}: {e}")
+        finally:
+            if db_lock_token:
+                release_invoice_db_lock(inv_obj_id, db_lock_token)
 
     return {"status": "ok"}
 
@@ -6407,13 +6984,13 @@ def get_sales_summary(
                 continue
             filtered.append((inv, inv_dt, inv_date_str))
 
-        total_sales = round(sum(float(inv.get("total_amount", 0)) for inv, _, _ in filtered), 2)
+        total_sales = float(round_money(sum((to_decimal(inv.get("total_amount", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
         total_invoices = len(filtered)
-        paid_amount = round(sum(float(inv.get("amount_paid", 0)) for inv, _, _ in filtered), 2)
-        pending_amount = round(sum(float(inv.get("balance_due", 0)) for inv, _, _ in filtered), 2)
-        taxable_sales = round(sum(float(inv.get("taxable_amount", 0)) for inv, _, _ in filtered), 2)
-        total_gst = round(sum(float(inv.get("gst_amount", 0)) for inv, _, _ in filtered), 2)
-        total_discount = round(sum(float(inv.get("discount", 0)) for inv, _, _ in filtered), 2)
+        paid_amount = float(round_money(sum((to_decimal(inv.get("amount_paid", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
+        pending_amount = float(round_money(sum((to_decimal(inv.get("balance_due", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
+        taxable_sales = float(round_money(sum((to_decimal(inv.get("taxable_amount", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
+        total_gst = float(round_money(sum((to_decimal(inv.get("gst_amount", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
+        total_discount = float(round_money(sum((to_decimal(inv.get("discount", 0)) for inv, _, _ in filtered), MONEY_ZERO)))
 
         weekly_map = {}
         monthly_map = {}
@@ -6514,30 +7091,45 @@ def get_gst_report(
             cust_addr = (cust.get("address") or "").lower()
             is_intra = (company_state in cust_addr) if cust_addr else True
 
-            inv_taxable = round(float(inv.get("taxable_amount", 0)), 2)
-            inv_gst = round(float(inv.get("gst_amount", 0)), 2)
-            inv_total = round(float(inv.get("total_amount", 0)), 2)
-            inv_paid = round(float(inv.get("amount_paid", 0)), 2)
+            inv_taxable_d = round_money(inv.get("taxable_amount", 0))
+            inv_gst_d = round_money(inv.get("gst_amount", 0))
+            inv_total_d = round_money(inv.get("total_amount", 0))
+            inv_paid_d = round_money(inv.get("amount_paid", 0))
 
-            paid_ratio = min(1.0, max(0.0, inv_paid / inv_total)) if inv_total > 0 else (1.0 if inv.get("balance_due", 0) <= 0 else 0.0)
+            inv_taxable = float(inv_taxable_d)
+            inv_gst = float(inv_gst_d)
+
+            if inv_total_d > MONEY_ZERO:
+                paid_ratio_d = min(Decimal("1"), max(Decimal("0"), inv_paid_d / inv_total_d))
+            else:
+                paid_ratio_d = Decimal("1") if round_money(inv.get("balance_due", 0)) <= MONEY_ZERO else Decimal("0")
 
             if is_intra:
                 supply_type = "Intra-State"
-                cgst_b = round(inv_gst / 2.0, 2)
-                sgst_b = round(inv_gst - cgst_b, 2)
-                igst_b = 0.0
+                if inv.get("cgst_amount") is not None and inv.get("sgst_amount") is not None:
+                    cgst_b_d = round_money(inv.get("cgst_amount", 0))
+                    sgst_b_d = round_money(inv.get("sgst_amount", 0))
+                else:
+                    cgst_b_d = round_money(inv_gst_d / Decimal("2"))
+                    sgst_b_d = round_money(inv_gst_d - cgst_b_d)
+                igst_b_d = MONEY_ZERO
             else:
                 supply_type = "Inter-State"
-                cgst_b = 0.0
-                sgst_b = 0.0
-                igst_b = inv_gst
+                cgst_b_d = MONEY_ZERO
+                sgst_b_d = MONEY_ZERO
+                igst_b_d = round_money(inv.get("igst_amount")) if inv.get("igst_amount") is not None else inv_gst_d
 
-            cgst_c = round(cgst_b * paid_ratio, 2)
-            cgst_l = round(cgst_b - cgst_c, 2)
-            sgst_c = round(sgst_b * paid_ratio, 2)
-            sgst_l = round(sgst_b - sgst_c, 2)
-            igst_c = round(igst_b * paid_ratio, 2)
-            igst_l = round(igst_b - igst_c, 2)
+            cgst_c_d = round_money(cgst_b_d * paid_ratio_d)
+            cgst_l_d = round_money(cgst_b_d - cgst_c_d)
+            sgst_c_d = round_money(sgst_b_d * paid_ratio_d)
+            sgst_l_d = round_money(sgst_b_d - sgst_c_d)
+            igst_c_d = round_money(igst_b_d * paid_ratio_d)
+            igst_l_d = round_money(igst_b_d - igst_c_d)
+
+            cgst_b, sgst_b, igst_b = float(cgst_b_d), float(sgst_b_d), float(igst_b_d)
+            cgst_c, cgst_l = float(cgst_c_d), float(cgst_l_d)
+            sgst_c, sgst_l = float(sgst_c_d), float(sgst_l_d)
+            igst_c, igst_l = float(igst_c_d), float(igst_l_d)
 
             total_taxable += inv_taxable
             total_cgst_billed += cgst_b
@@ -6792,16 +7384,21 @@ def get_admin_dashboard(current_user: dict = Depends(require_admin)):
         all_invoices = list(invoices_collection.find())
         all_payments = list(payments_collection.find())
 
-        # 1. High-level Summary Metrics
+        # 1. High-level Summary Metrics (Decimal + ROUND_HALF_UP)
         total_invoices_count = len(all_invoices)
-        total_invoiced_amount = round(sum(float(i.get("total_amount", 0)) for i in all_invoices), 2)
+        total_invoiced_dec = round_money(sum((to_decimal(i.get("total_amount", 0)) for i in all_invoices), MONEY_ZERO))
+        total_invoiced_amount = float(total_invoiced_dec)
 
         cleared_payments = [p for p in all_payments if p.get("status") in ["SUCCESS", "CLEARED"]]
-        total_revenue = round(sum(float(p.get("amount", 0)) for p in cleared_payments), 2)
+        total_payments_received_dec = round_money(sum((to_decimal(p.get("amount", 0)) for p in cleared_payments), MONEY_ZERO))
+        total_payments_received = float(total_payments_received_dec)
         total_payments_received_count = len(cleared_payments)
 
-        pending_invoices = [i for i in all_invoices if float(i.get("balance_due", 0)) > 0]
-        pending_payments_amount = round(sum(float(i.get("balance_due", 0)) for i in pending_invoices), 2)
+        # Total Revenue (Invoiced) reflects billed invoice totals, separate from Payments Received
+        total_revenue = total_invoiced_amount
+
+        pending_invoices = [i for i in all_invoices if round_money(i.get("balance_due", 0)) > MONEY_ZERO]
+        pending_payments_amount = float(round_money(sum((to_decimal(i.get("balance_due", 0)) for i in pending_invoices), MONEY_ZERO)))
         pending_payments_count = len(pending_invoices)
 
         overdue_invoices = [
@@ -6809,7 +7406,7 @@ def get_admin_dashboard(current_user: dict = Depends(require_admin)):
             if (i.get("due_date") or today_str) < today_str
         ]
         overdue_invoices_count = len(overdue_invoices)
-        overdue_invoices_amount = round(sum(float(i.get("balance_due", 0)) for i in overdue_invoices), 2)
+        overdue_invoices_amount = float(round_money(sum((to_decimal(i.get("balance_due", 0)) for i in overdue_invoices), MONEY_ZERO)))
 
         total_customers = customers_collection.count_documents({})
         total_products = products_collection.count_documents({})
@@ -6948,9 +7545,9 @@ def get_admin_dashboard(current_user: dict = Depends(require_admin)):
                 "total_invoiced_amount": total_invoiced_amount,
                 "total_customers": total_customers,
                 "total_products": total_products,
-                "total_payments_received": total_revenue,
+                "total_payments_received": total_payments_received,
                 "total_payments_received_count": total_payments_received_count,
-                "total_payments_received_amount": total_revenue,
+                "total_payments_received_amount": total_payments_received,
                 "pending_payments": pending_payments_amount,
                 "pending_payments_count": pending_payments_count,
                 "pending_payments_amount": pending_payments_amount,
@@ -6975,7 +7572,7 @@ def get_admin_dashboard(current_user: dict = Depends(require_admin)):
                 "payment_methods": payment_methods,
                 "invoice_status": invoice_status_breakdown,
                 "paid_vs_pending": {
-                    "paid_amount": total_revenue,
+                    "paid_amount": total_payments_received,
                     "pending_amount": pending_payments_amount,
                     "paid_count": total_payments_received_count,
                     "pending_count": pending_payments_count,
@@ -7619,6 +8216,66 @@ def accept_invite(request: AcceptInviteRequest):
 # Notifications System
 # -------------------------
 
+
+def get_notification_scope_filter(current_user: dict) -> dict[str, Any]:
+    """
+    Constructs a strict MongoDB query filter ensuring complete notification isolation.
+    Every user only sees notifications explicitly intended for their identity or authorized role:
+      - Customer: Only notifications explicitly addressed to their user_id, or their
+                  customer_id (excluding internal staff/admin notifications), or global
+                  broadcasts intended for all customers.
+      - Staff: Only notifications addressed to their user_id, or broadcast to staff/all.
+      - Admin: Only notifications addressed to their user_id, or broadcast to admin/staff/all.
+    Prevents leaking notifications across unrelated accounts, customers, or roles.
+    """
+    role = (current_user.get("role") or "").lower()
+    user_id = str(current_user.get("id", "") or "")
+    cust_id = str(current_user.get("customer_id", "") or "") if current_user.get("customer_id") else None
+
+    if role == "customer":
+        customer_clauses: list[dict[str, Any]] = []
+        if user_id:
+            customer_clauses.append({
+                "recipient_user_id": user_id,
+                "recipient_role": {"$nin": ["admin", "staff"]},
+            })
+        if cust_id:
+            customer_clauses.append({
+                "customer_id": cust_id,
+                "recipient_user_id": {"$in": [None, "", user_id]},
+                "recipient_role": {"$nin": ["admin", "staff"]},
+            })
+        # Broadcasts strictly intended for all customers (no target user or customer account)
+        customer_clauses.append({
+            "recipient_role": {"$in": ["customer", "all"]},
+            "customer_id": {"$in": [None, ""]},
+            "recipient_user_id": {"$in": [None, ""]},
+        })
+        return {"$or": customer_clauses} if len(customer_clauses) > 1 else customer_clauses[0]
+
+    elif role == "staff":
+        staff_clauses: list[dict[str, Any]] = [
+            {
+                "recipient_role": {"$in": ["staff", "all"]},
+                "recipient_user_id": {"$in": [None, "", user_id]},
+            },
+        ]
+        if user_id:
+            staff_clauses.append({"recipient_user_id": user_id})
+        return {"$or": staff_clauses}
+
+    else:  # admin
+        admin_clauses: list[dict[str, Any]] = [
+            {
+                "recipient_role": {"$in": ["admin", "staff", "all"]},
+                "recipient_user_id": {"$in": [None, "", user_id]},
+            },
+        ]
+        if user_id:
+            admin_clauses.append({"recipient_user_id": user_id})
+        return {"$or": admin_clauses}
+
+
 @app.get("/notifications")
 def get_notifications(
     unread_only: bool = False,
@@ -7626,38 +8283,19 @@ def get_notifications(
     current_user: dict = Depends(require_customer_or_staff_or_admin),
 ):
     """
-    Retrieve in-app notifications scoped to current authenticated role and user ID.
+    Retrieve in-app notifications scoped strictly to current authenticated user and authorized role.
+    Uses verified authentication token identity — never trusts unauthenticated client query params.
     """
-    role = current_user.get("role")
-    user_id = str(current_user.get("id", ""))
-    cust_id = current_user.get("customer_id")
-
-    query: dict[str, Any] = {}
-    if role == "customer":
-        or_clauses: list[dict[str, Any]] = [{"recipient_role": "customer"}]
-        if cust_id:
-            or_clauses.append({"customer_id": str(cust_id)})
-        if user_id:
-            or_clauses.append({"recipient_user_id": user_id})
-        query["$or"] = or_clauses
-    elif role == "staff":
-        query["$or"] = [
-            {"recipient_role": {"$in": ["staff", "all"]}},
-            {"recipient_user_id": user_id},
-        ]
-    else:  # admin
-        query["$or"] = [
-            {"recipient_role": {"$in": ["admin", "staff", "all"]}},
-            {"recipient_user_id": user_id},
-        ]
+    scope_filter = get_notification_scope_filter(current_user)
 
     if unread_only:
-        query["is_read"] = False
+        query = {"$and": [scope_filter, {"is_read": False}]}
+    else:
+        query = scope_filter
 
     try:
         items = list(notifications_collection.find(query).sort("created_at", -1).limit(limit))
-        unread_q = dict(query)
-        unread_q["is_read"] = False
+        unread_q = {"$and": [scope_filter, {"is_read": False}]}
         unread_count = notifications_collection.count_documents(unread_q)
 
         return {
@@ -7668,6 +8306,30 @@ def get_notifications(
         raise HTTPException(status_code=503, detail="Could not retrieve notifications.")
 
 
+@app.get("/notifications/{notification_id}")
+def get_notification_by_id(
+    notification_id: str,
+    current_user: dict = Depends(require_customer_or_staff_or_admin),
+):
+    """
+    Retrieve a single notification, enforcing ownership/scope check to prevent IDOR.
+    """
+    notif_obj_id = valid_object_id(notification_id, "notification")
+    notif = notifications_collection.find_one({"_id": notif_obj_id})
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+
+    scope_filter = get_notification_scope_filter(current_user)
+    authorized = notifications_collection.find_one({"$and": [{"_id": notif_obj_id}, scope_filter]})
+    if not authorized:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied. You do not have permission to view this notification.",
+        )
+
+    return serialize_document(authorized)
+
+
 @app.put("/notifications/{notification_id}/read")
 def mark_notification_read(
     notification_id: str,
@@ -7675,8 +8337,21 @@ def mark_notification_read(
 ):
     """
     Mark a single notification as read.
+    Enforces ownership/scope authorization to prevent IDOR across users and roles.
     """
     notif_obj_id = valid_object_id(notification_id, "notification")
+    notif = notifications_collection.find_one({"_id": notif_obj_id})
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+
+    scope_filter = get_notification_scope_filter(current_user)
+    authorized = notifications_collection.find_one({"$and": [{"_id": notif_obj_id}, scope_filter]})
+    if not authorized:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied. You do not have permission to modify this notification.",
+        )
+
     res = notifications_collection.update_one(
         {"_id": notif_obj_id},
         {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc).isoformat()}},
@@ -7692,35 +8367,46 @@ def mark_all_notifications_read(
 ):
     """
     Mark all unread notifications for the current user as read.
+    Scoped strictly to the authenticated user's authorized notifications.
     """
-    role = current_user.get("role")
-    user_id = str(current_user.get("id", ""))
-    cust_id = current_user.get("customer_id")
+    scope_filter = get_notification_scope_filter(current_user)
+    query = {"$and": [scope_filter, {"is_read": False}]}
 
-    query: dict[str, Any] = {"is_read": False}
-    if role == "customer":
-        or_clauses: list[dict[str, Any]] = [{"recipient_role": "customer"}]
-        if cust_id:
-            or_clauses.append({"customer_id": str(cust_id)})
-        if user_id:
-            or_clauses.append({"recipient_user_id": user_id})
-        query["$or"] = or_clauses
-    elif role == "staff":
-        query["$or"] = [
-            {"recipient_role": {"$in": ["staff", "all"]}},
-            {"recipient_user_id": user_id},
-        ]
-    else:
-        query["$or"] = [
-            {"recipient_role": {"$in": ["admin", "staff", "all"]}},
-            {"recipient_user_id": user_id},
-        ]
-
-    notifications_collection.update_many(
+    result = notifications_collection.update_many(
         query,
         {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc).isoformat()}},
     )
-    return {"status": "success", "message": "All notifications marked as read."}
+    return {
+        "status": "success",
+        "message": "All notifications marked as read.",
+        "modified_count": result.modified_count,
+    }
+
+
+@app.delete("/notifications/{notification_id}")
+def delete_notification(
+    notification_id: str,
+    current_user: dict = Depends(require_customer_or_staff_or_admin),
+):
+    """
+    Delete a single notification owned by or scoped to the current user.
+    Enforces ownership/scope authorization to prevent IDOR across users and roles.
+    """
+    notif_obj_id = valid_object_id(notification_id, "notification")
+    notif = notifications_collection.find_one({"_id": notif_obj_id})
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+
+    scope_filter = get_notification_scope_filter(current_user)
+    authorized = notifications_collection.find_one({"$and": [{"_id": notif_obj_id}, scope_filter]})
+    if not authorized:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied. You do not have permission to delete this notification.",
+        )
+
+    notifications_collection.delete_one({"_id": notif_obj_id})
+    return {"status": "success", "message": "Notification deleted successfully."}
 
 
 # -------------------------

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import QRCode from 'qrcode'
 import { invoiceApi } from '../../services/api'
 import { money } from '../../utils/formatters'
@@ -13,18 +13,23 @@ export default function InvoiceDetailModal({ invoice, companySettings, onClose, 
   const [downloadingPdf, setDownloadingPdf] = useState(false)
 
   // Normalize companySettings to handle direct object or nested { settings: ... } or { company: ... }
-  const comp =
-    companySettings?.settings ||
-    companySettings?.company ||
-    companySettings ||
-    {}
+  const comp = useMemo(
+    () =>
+      companySettings?.settings ||
+      companySettings?.company ||
+      companySettings ||
+      {},
+    [companySettings]
+  )
 
   const invoiceId = inv?.id || inv?._id || invoice?.id || invoice?._id || ''
 
   // Fetch complete invoice data including itemized payments, modes, and pending status
   useEffect(() => {
     let active = true
-    setInv(invoice)
+    Promise.resolve().then(() => {
+      if (active) setInv(invoice)
+    })
     const targetId = invoice?.id || invoice?._id
     if (targetId && invoiceApi?.get) {
       invoiceApi
@@ -39,7 +44,7 @@ export default function InvoiceDetailModal({ invoice, companySettings, onClose, 
     return () => {
       active = false
     }
-  }, [invoice?.id, invoice?._id])
+  }, [invoice])
 
   // Real-time polling while invoice modal is open
   useEffect(() => {
@@ -246,12 +251,16 @@ export default function InvoiceDetailModal({ invoice, companySettings, onClose, 
                   }}
                 />
               ) : (
-                <div
-                  className="brand-logo-icon"
-                  style={{ width: '48px', height: '48px', fontSize: '20px' }}
-                >
-                  VB
-                </div>
+                <img
+                  src="/viora-bills-logo.png"
+                  alt="Viora Bills"
+                  style={{
+                    height: '44px',
+                    width: 'auto',
+                    maxWidth: '150px',
+                    objectFit: 'contain',
+                  }}
+                />
               )}
               <div>
                 <h2

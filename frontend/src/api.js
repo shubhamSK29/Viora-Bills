@@ -298,6 +298,13 @@ export const invoiceApi = {
 }
 
 // ─── Payment API ────────────────────────────────────────────────────────────
+export function generateIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
+}
+
 export const paymentApi = {
   list: (params = {}) => {
     const defaultParams = { limit: 20, page: 1 }
@@ -307,25 +314,34 @@ export const paymentApi = {
 
   getCsvUrl: () => `${API_BASE_URL}/payments/csv?token=${getStoredToken() || ''}`,
 
-  create: (payment) =>
-    apiRequest('/payments', {
+  create: (payment, idempotencyKey = null) => {
+    const key = idempotencyKey || payment?.idempotency_key
+    return apiRequest('/payments', {
       method: 'POST',
+      headers: key ? { 'Idempotency-Key': key } : {},
       body: JSON.stringify(payment),
-    }),
+    })
+  },
 
   getSummary: () => apiRequest('/payments/summary'),
 
-  submitUpiReference: (invoiceId, payload) =>
-    apiRequest(`/customer/invoices/${invoiceId}/submit-upi`, {
+  submitUpiReference: (invoiceId, payload, idempotencyKey = null) => {
+    const key = idempotencyKey || payload?.idempotency_key
+    return apiRequest(`/customer/invoices/${invoiceId}/submit-upi`, {
       method: 'POST',
+      headers: key ? { 'Idempotency-Key': key } : {},
       body: JSON.stringify(payload),
-    }),
+    })
+  },
 
-  submitCardPayment: (invoiceId, payload) =>
-    apiRequest(`/customer/invoices/${invoiceId}/submit-card`, {
+  submitCardPayment: (invoiceId, payload, idempotencyKey = null) => {
+    const key = idempotencyKey || payload?.idempotency_key
+    return apiRequest(`/customer/invoices/${invoiceId}/submit-card`, {
       method: 'POST',
+      headers: key ? { 'Idempotency-Key': key } : {},
       body: JSON.stringify(payload),
-    }),
+    })
+  },
 
   getCardConfig: () => apiRequest('/payments/card/config'),
 
@@ -341,11 +357,14 @@ export const paymentApi = {
       body: JSON.stringify(payload),
     }),
 
-  verifyCardPayment: (payload) =>
-    apiRequest('/payments/card/verify', {
+  verifyCardPayment: (payload, idempotencyKey = null) => {
+    const key = idempotencyKey || payload?.idempotency_key
+    return apiRequest('/payments/card/verify', {
       method: 'POST',
+      headers: key ? { 'Idempotency-Key': key } : {},
       body: JSON.stringify(payload),
-    }),
+    })
+  },
 
   getReceipt: (id) => apiRequest(`/payments/${id}/receipt`),
 
@@ -506,6 +525,8 @@ export const notificationApi = {
     return apiRequest(`/notifications${qs ? `?${qs}` : ''}`)
   },
 
+  get: (id) => apiRequest(`/notifications/${id}`),
+
   markRead: (id) =>
     apiRequest(`/notifications/${id}/read`, {
       method: 'PUT',
@@ -514,6 +535,11 @@ export const notificationApi = {
   markAllRead: () =>
     apiRequest('/notifications/read-all', {
       method: 'PUT',
+    }),
+
+  delete: (id) =>
+    apiRequest(`/notifications/${id}`, {
+      method: 'DELETE',
     }),
 }
 

@@ -19,6 +19,20 @@ from backend.main import (
 client = TestClient(app)
 
 
+def _cleanup_test_pay_records():
+    from main import recalculate_invoice_payment_status
+    from bson import ObjectId
+    affected_inv_ids = {
+        str(p["invoice_id"])
+        for p in payments_collection.find({"reference": {"$regex": "^TEST_PAY_"}}, {"invoice_id": 1})
+        if p.get("invoice_id")
+    }
+    payments_collection.delete_many({"reference": {"$regex": "^TEST_PAY_"}})
+    for iid in affected_inv_ids:
+        if ObjectId.is_valid(iid):
+            recalculate_invoice_payment_status(ObjectId(iid))
+
+
 @pytest.fixture(scope="module")
 def setup_data():
     """Create test users, customer, and product for payment mode and audit tests."""
@@ -29,7 +43,7 @@ def setup_data():
     users_collection.delete_many({"email": {"$in": [admin_email, staff_email, customer_email]}})
     customers_collection.delete_many({"email": customer_email})
     products_collection.delete_many({"name": "Audit Test Item"})
-    payments_collection.delete_many({"reference": {"$regex": "^TEST_PAY_"}})
+    _cleanup_test_pay_records()
 
     # Create customer record
     cust_res = customers_collection.insert_one({
@@ -98,7 +112,7 @@ def setup_data():
     users_collection.delete_many({"email": {"$in": [admin_email, staff_email, customer_email]}})
     customers_collection.delete_many({"email": customer_email})
     products_collection.delete_many({"name": "Audit Test Item"})
-    payments_collection.delete_many({"reference": {"$regex": "^TEST_PAY_"}})
+    _cleanup_test_pay_records()
 
 
 # ==============================================================================

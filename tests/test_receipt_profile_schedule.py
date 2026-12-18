@@ -144,6 +144,7 @@ def setup_test_environment():
 
 def test_payment_receipt_pdf_generation_and_access_control():
     """Verify that cleared payments generate PDF receipts and enforce customer isolation."""
+    from main import recalculate_invoice_payment_status
     # 1. Create invoice for customer 1
     inv_res = invoices_collection.insert_one({
         "invoice_number": f"INV-REC-TEST-{int(datetime.now().timestamp())}",
@@ -151,7 +152,7 @@ def test_payment_receipt_pdf_generation_and_access_control():
         "customer_name": "Acme Retailers",
         "client_name": "Acme Retailers",
         "total_amount": 1000.0,
-        "paid_amount": 0.0,
+        "amount_paid": 0.0,
         "balance_due": 1000.0,
         "status": "UNPAID",
         "invoice_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -162,7 +163,7 @@ def test_payment_receipt_pdf_generation_and_access_control():
 
     # 2. Record a verified payment
     pay_res = payments_collection.insert_one({
-        "invoice_id": ObjectId(inv_id),
+        "invoice_id": inv_id,
         "invoice_number": "INV-REC-TEST",
         "customer_id": ObjectId(TEST_CUSTOMER_ID),
         "customer_name": "Acme Retailers",
@@ -175,6 +176,7 @@ def test_payment_receipt_pdf_generation_and_access_control():
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
     pay_id = str(pay_res.inserted_id)
+    recalculate_invoice_payment_status(ObjectId(inv_id))
 
     # 3. Customer 1 can download receipt PDF
     r1 = client.get(f"/payments/{pay_id}/receipt/pdf", headers=CUSTOMER_HEADERS)
@@ -194,7 +196,7 @@ def test_payment_receipt_pdf_generation_and_access_control():
 
     # 6. Bounced or unconfirmed payment cannot generate official receipt PDF
     bounced_pay = payments_collection.insert_one({
-        "invoice_id": ObjectId(inv_id),
+        "invoice_id": inv_id,
         "customer_id": ObjectId(TEST_CUSTOMER_ID),
         "amount": 500.0,
         "payment_method": "Cheque",
@@ -248,9 +250,9 @@ def test_payment_schedules_lifecycle_and_balance_protection():
         "customer_id": ObjectId(TEST_CUSTOMER_ID),
         "customer_name": "Acme Retailers",
         "total_amount": 2500.0,
-        "paid_amount": 500.0,
-        "balance_due": 2000.0,
-        "status": "PARTIALLY_PAID",
+        "amount_paid": 0.0,
+        "balance_due": 2500.0,
+        "status": "UNPAID",
         "invoice_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     })
     inv_id = str(inv_res.inserted_id)
@@ -305,9 +307,9 @@ def test_payment_schedules_lifecycle_and_balance_protection():
 
     # 5. CRITICAL INVARIANCE CHECK: Invoice balance must remain 2000.0 (scheduled payments must NOT reduce balance!)
     inv_after = invoices_collection.find_one({"_id": ObjectId(inv_id)})
-    assert float(inv_after["balance_due"]) == 2000.0, "CRITICAL ERROR: Payment schedule reduced invoice balance!"
-    assert float(inv_after["paid_amount"]) == 500.0
-    assert inv_after["status"] == "PARTIALLY_PAID"
+    assert float(inv_after["balance_due"]) == 2500.0, "CRITICAL ERROR: Payment schedule reduced invoice balance!"
+    assert float(inv_after["amount_paid"]) == 0.0
+    assert inv_after["status"] == "UNPAID"
 
     # 6. Customer 2 CANNOT access Customer 1 schedule
     c2_res = client.get(f"/payment-schedules/{sched_id}", headers=CUSTOMER_2_HEADERS)

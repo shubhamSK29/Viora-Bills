@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useOutletContext } from 'react-router-dom'
 import QRCode from 'qrcode'
-import { invoiceApi, customerApi, productApi, paymentApi } from '../services/api'
+import { invoiceApi, customerApi, productApi, paymentApi, generateIdempotencyKey } from '../services/api'
 import { useDebounce } from '../hooks/useDebounce'
 import { getTodayDate, getFutureDate, INDIAN_STATES } from '../utils/constants'
 import { money, formatDate } from '../utils/formatters'
@@ -11,11 +11,14 @@ import StatusBadge from '../components/common/StatusBadge'
 import Modal from '../components/common/Modal'
 import InvoiceDetailModal from '../components/invoices/InvoiceDetailModal'
 
+const EMPTY_SETTINGS = {}
+const NOOP = () => {}
+
 export default function InvoicesPage() {
   const outletCtx = useOutletContext() || {}
-  const companySettings = outletCtx.companySettings || {}
-  const setError = outletCtx.setError || (() => {})
-  const setSuccess = outletCtx.setSuccess || (() => {})
+  const companySettings = useMemo(() => outletCtx.companySettings || EMPTY_SETTINGS, [outletCtx.companySettings])
+  const setError = useMemo(() => outletCtx.setError || NOOP, [outletCtx.setError])
+  const setSuccess = useMemo(() => outletCtx.setSuccess || NOOP, [outletCtx.setSuccess])
 
   // Invoices list state
   const [invoices, setInvoices] = useState([])
@@ -297,6 +300,14 @@ export default function InvoicesPage() {
       setError('Please select at least one product with a quantity greater than zero.')
       return
     }
+    const invalidPrecision = validItems.find((it) => {
+      const q = Number(it.quantity)
+      return !Number.isFinite(q) || Math.round(q * 1000) / 1000 !== q
+    })
+    if (invalidPrecision) {
+      setError('Product quantities support up to 3 decimal places (e.g., 2.75 or 1.125).')
+      return
+    }
 
     setCreating(true)
     try {
@@ -354,13 +365,17 @@ export default function InvoicesPage() {
     }
 
     setPaying(true)
+    const idemKey = payingInvoice._idempotencyKey || generateIdempotencyKey()
+    if (!payingInvoice._idempotencyKey) {
+      setPayingInvoice((prev) => (prev ? { ...prev, _idempotencyKey: idemKey } : prev))
+    }
     try {
       await paymentApi.create({
         invoice_id: payingInvoice.id,
         amount: amt,
         payment_method: payMethod,
         reference: payReference.trim() || undefined,
-      })
+      }, idemKey)
       setSuccess(`Payment of ${money(amt)} recorded successfully for invoice ${payingInvoice.invoice_number || payingInvoice.id}.`)
       setPayingInvoice(null)
       await fetchInvoices()
@@ -653,11 +668,12 @@ export default function InvoicesPage() {
                             <input
                               className="form-control"
                               type="number"
-                              min="1"
+                              min="0.001"
+                              step="0.001"
                               required
                               value={item.quantity}
                               onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
-                              style={{ width: '90px' }}
+                              style={{ width: '100px' }}
                             />
                           </td>
                           <td>{money(price)}</td>

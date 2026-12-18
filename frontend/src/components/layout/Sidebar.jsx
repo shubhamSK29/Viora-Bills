@@ -120,9 +120,8 @@ export default function Sidebar({
   userRole = 'staff',
   systemOnline = true,
   isCollapsed = false,
-  onToggleCollapse,
 }) {
-  let navItems = []
+  let navItems
 
   if (userRole === 'customer') {
     navItems = [
@@ -187,9 +186,14 @@ export default function Sidebar({
       >
         <div className="sidebar-header">
           <div className="brand-wrapper" title={`${companyName} - ${roleSubtitle}`}>
-            <div className="brand-logo-icon">VB</div>
+            <div className="brand-logo-container">
+              <img
+                src="/viora-bills-logo.png"
+                alt="Viora Bills"
+                className="brand-logo-img"
+              />
+            </div>
             <div className="brand-text">
-              <h1>{companyName}</h1>
               <p>{roleSubtitle}</p>
             </div>
           </div>

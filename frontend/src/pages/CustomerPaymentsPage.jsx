@@ -1,11 +1,10 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { customerPortalApi, paymentApi } from '../services/api'
+import { customerPortalApi } from '../services/api'
 import { money } from '../utils/formatters'
 import StatusBadge from '../components/common/StatusBadge'
 import LoadingSpinner from '../components/common/LoadingSpinner'
 import Pagination from '../components/common/Pagination'
-import Modal from '../components/common/Modal'
 import Alert from '../components/common/Alert'
 import PaymentReceiptModal from '../components/payments/PaymentReceiptModal'
 

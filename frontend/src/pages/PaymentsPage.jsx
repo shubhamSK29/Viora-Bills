@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useOutletContext } from 'react-router-dom'
 import QRCode from 'qrcode'
-import { paymentApi, invoiceApi, paymentScheduleApi } from '../services/api'
+import { paymentApi, invoiceApi, paymentScheduleApi, generateIdempotencyKey } from '../services/api'
 import { useDebounce } from '../hooks/useDebounce'
 import { getTodayDate } from '../utils/constants'
 import { money, formatDate } from '../utils/formatters'
@@ -42,6 +42,7 @@ export default function PaymentsPage() {
   const [payAmount, setPayAmount] = useState('')
   const [paymentDate, setPaymentDate] = useState(getTodayDate())
   const [notes, setNotes] = useState('')
+  const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey())
 
   // UPI Channel fields
   const [upiReference, setUpiReference] = useState('')
@@ -390,7 +391,7 @@ export default function PaymentsPage() {
         payload.cheque_date = chequeDate || getTodayDate()
       }
 
-      const res = await paymentApi.create(payload)
+      const res = await paymentApi.create(payload, idempotencyKey)
 
       setSuccess(
         activeChannelTab === 'Cheque'
@@ -405,6 +406,7 @@ export default function PaymentsPage() {
       setChequeNumber('')
       setChequeBankName('')
       setNotes('')
+      setIdempotencyKey(generateIdempotencyKey())
 
       await fetchPayments()
       await loadSummary()
@@ -495,121 +497,109 @@ export default function PaymentsPage() {
   return (
     <div>
       <div className={selectedReceipt ? 'no-print' : ''}>
-      {/* ─── 1. Payment Dashboard Metrics ────────────────────────────────────── */}
-      <div className="metrics-grid" style={{ marginBottom: '20px' }}>
-        <div className="card metric-card">
-          <div className="metric-header">
-            <span className="metric-title">Total Received</span>
-            <span className="metric-icon" style={{ color: '#059669' }}>
+      {/* ─── 1. Payment Financial Summary Cards ──────────────────────────────── */}
+      <div className="payments-summary-grid">
+        <div className="payments-kpi-card payments-kpi-card--green">
+          <div className="payments-kpi-top">
+            <span className="payments-kpi-label">Total Received</span>
+            <div className="metric-icon-wrap" style={{ background: '#ecfdf5', color: '#059669' }}>
               💰
-            </span>
+            </div>
           </div>
-          <div className="metric-value" style={{ color: '#059669' }}>
+          <div className="payments-kpi-amount" style={{ color: '#059669' }}>
             {money(summary?.total_received ?? 0)}
           </div>
-          <div className="metric-footer">
-            <span>Cleared & Confirmed Settlements</span>
+          <div className="payments-kpi-footer">
+            Cleared &amp; confirmed settlements
           </div>
         </div>
 
-        <div className="card metric-card">
-          <div className="metric-header">
-            <span className="metric-title">Total Pending</span>
-            <span className="metric-icon" style={{ color: '#d97706' }}>
+        <div className="payments-kpi-card payments-kpi-card--amber">
+          <div className="payments-kpi-top">
+            <span className="payments-kpi-label">Total Pending</span>
+            <div className="metric-icon-wrap" style={{ background: '#fffbeb', color: '#d97706' }}>
               ⏳
-            </span>
+            </div>
           </div>
-          <div className="metric-value" style={{ color: '#d97706' }}>
+          <div className="payments-kpi-amount" style={{ color: '#d97706' }}>
             {money(summary?.total_pending ?? 0)}
           </div>
-          <div className="metric-footer">
-            <span>Pending Cheques & UPI Verifications</span>
+          <div className="payments-kpi-footer">
+            Pending cheques and UPI verifications
           </div>
         </div>
 
-        <div className="card metric-card">
-          <div className="metric-header">
-            <span className="metric-title">Cash & UPI</span>
-            <span className="metric-icon" style={{ color: '#2563eb' }}>
+        <div className="payments-kpi-card payments-kpi-card--blue">
+          <div className="payments-kpi-top">
+            <span className="payments-kpi-label">Cash &amp; UPI</span>
+            <div className="metric-icon-wrap" style={{ background: '#eff6ff', color: '#2563eb' }}>
               📱
-            </span>
+            </div>
           </div>
-          <div className="metric-value">
+          <div className="payments-kpi-amount">
             {money((summary?.total_cash ?? 0) + (summary?.total_upi ?? 0))}
           </div>
-          <div className="metric-footer">
-            <span>Cash: {money(summary?.total_cash ?? 0)} | UPI: {money(summary?.total_upi ?? 0)}</span>
+          <div className="payments-kpi-breakdown">
+            <div className="payments-kpi-row">
+              <span className="payments-kpi-row-label">Cash</span>
+              <span className="payments-kpi-row-val">{money(summary?.total_cash ?? 0)}</span>
+            </div>
+            <div className="payments-kpi-row">
+              <span className="payments-kpi-row-label">UPI</span>
+              <span className="payments-kpi-row-val">{money(summary?.total_upi ?? 0)}</span>
+            </div>
           </div>
         </div>
 
-        <div className="card metric-card">
-          <div className="metric-header">
-            <span className="metric-title">Cheques & Cards</span>
-            <span className="metric-icon" style={{ color: '#7c3aed' }}>
+        <div className="payments-kpi-card payments-kpi-card--violet">
+          <div className="payments-kpi-top">
+            <span className="payments-kpi-label">Cheques &amp; Cards</span>
+            <div className="metric-icon-wrap" style={{ background: '#f5f3ff', color: '#7c3aed' }}>
               🏛️
-            </span>
+            </div>
           </div>
-          <div className="metric-value">
+          <div className="payments-kpi-amount">
             {money((summary?.total_cleared_cheque ?? 0) + (summary?.total_card ?? 0))}
           </div>
-          <div className="metric-footer">
-            <span>
-              Cleared: {money(summary?.total_cleared_cheque ?? 0)} | Bounced: {money(summary?.total_bounced_failed ?? 0)}
-            </span>
+          <div className="payments-kpi-breakdown">
+            <div className="payments-kpi-row">
+              <span className="payments-kpi-row-label">Cleared</span>
+              <span className="payments-kpi-row-val" style={{ color: '#059669' }}>
+                {money(summary?.total_cleared_cheque ?? 0)}
+              </span>
+            </div>
+            <div className="payments-kpi-row">
+              <span className="payments-kpi-row-label">Bounced</span>
+              <span className="payments-kpi-row-val" style={{ color: '#dc2626' }}>
+                {money(summary?.total_bounced_failed ?? 0)}
+              </span>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ─── 2. Top Action & Filter Bar ──────────────────────────────────────── */}
+      {/* ─── 2. Payment Receipts & Settlement Center ─────────────────────────── */}
       <div className="card" style={{ marginBottom: '20px' }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '12px',
-          }}
-        >
+        <div className="payments-center-header">
           <div>
-            <h3 className="card-title">Payment Receipts & Settlement Center</h3>
+            <h3 className="card-title">Payment Receipts &amp; Settlement Center</h3>
             <p className="card-desc">
               Audit trail of customer payments, transaction references, dynamic UPI QR, and cheque lifecycles
             </p>
           </div>
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', background: '#f1f5f9', borderRadius: '6px', padding: '3px' }}>
+          <div className="payments-toolbar-actions">
+            <div className="payments-tab-switch">
               <button
                 type="button"
                 onClick={() => setActiveViewTab('records')}
-                style={{
-                  padding: '5px 12px',
-                  borderRadius: '4px',
-                  border: 'none',
-                  background: activeViewTab === 'records' ? '#ffffff' : 'transparent',
-                  fontWeight: activeViewTab === 'records' ? 700 : 500,
-                  color: activeViewTab === 'records' ? '#1e3a8a' : '#64748b',
-                  boxShadow: activeViewTab === 'records' ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                }}
+                className={`payments-tab-btn ${activeViewTab === 'records' ? 'is-active' : ''}`}
               >
                 Payment Records ({total})
               </button>
               <button
                 type="button"
                 onClick={() => setActiveViewTab('schedules')}
-                style={{
-                  padding: '5px 12px',
-                  borderRadius: '4px',
-                  border: 'none',
-                  background: activeViewTab === 'schedules' ? '#ffffff' : 'transparent',
-                  fontWeight: activeViewTab === 'schedules' ? 700 : 500,
-                  color: activeViewTab === 'schedules' ? '#1e3a8a' : '#64748b',
-                  boxShadow: activeViewTab === 'schedules' ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                }}
+                className={`payments-tab-btn ${activeViewTab === 'schedules' ? 'is-active' : ''}`}
               >
                 ⏰ Scheduled Payments
               </button>
@@ -638,19 +628,12 @@ export default function PaymentsPage() {
           </div>
         </div>
 
-        {/* Filters */}
-        <div
-          style={{
-            marginTop: '16px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '12px',
-          }}
-        >
-          <div style={{ display: 'flex', gap: '10px', flex: 1, maxWidth: '380px' }}>
+        {/* Search & Filters */}
+        <div className="payments-filters-bar">
+          <div className="payments-filter-field payments-filter-field--search">
+            <label className="payments-filter-label" htmlFor="payments-search">Search</label>
             <input
+              id="payments-search"
               className="form-control"
               type="search"
               placeholder="Search receipt #, invoice, customer, reference…"
@@ -659,13 +642,13 @@ export default function PaymentsPage() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '13px', color: '#64748b' }}>Method:</span>
+          <div className="payments-filter-field">
+            <label className="payments-filter-label" htmlFor="payments-method">Method</label>
             <select
+              id="payments-method"
               className="form-control"
               value={methodFilter}
               onChange={(e) => setMethodFilter(e.target.value)}
-              style={{ width: 'auto', padding: '4px 8px', height: '32px' }}
             >
               <option value="ALL">All Methods</option>
               <option value="UPI">UPI</option>
@@ -674,13 +657,15 @@ export default function PaymentsPage() {
               <option value="Cheque">Cheque</option>
               <option value="Bank Transfer">Bank Transfer</option>
             </select>
+          </div>
 
-            <span style={{ fontSize: '13px', color: '#64748b', marginLeft: '6px' }}>Status:</span>
+          <div className="payments-filter-field">
+            <label className="payments-filter-label" htmlFor="payments-status">Status</label>
             <select
+              id="payments-status"
               className="form-control"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              style={{ width: 'auto', padding: '4px 8px', height: '32px' }}
             >
               <option value="ALL">All Statuses</option>
               <option value="SUCCESS">Paid / Cleared</option>
@@ -689,38 +674,46 @@ export default function PaymentsPage() {
               <option value="BOUNCED">Bounced</option>
               <option value="FAILED">Failed / Cancelled</option>
             </select>
+          </div>
 
+          <div className="payments-filter-field">
+            <label className="payments-filter-label" htmlFor="payments-start-date">From Date</label>
             <input
+              id="payments-start-date"
               className="form-control"
               type="date"
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
               title="Start Date"
-              style={{ width: '135px' }}
             />
-            <span style={{ color: '#94a3b8' }}>–</span>
+          </div>
+
+          <div className="payments-filter-field">
+            <label className="payments-filter-label" htmlFor="payments-end-date">To Date</label>
             <input
+              id="payments-end-date"
               className="form-control"
               type="date"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
               title="End Date"
-              style={{ width: '135px' }}
             />
-            {(startDate || endDate) && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setStartDate('')
-                  setEndDate('')
-                }}
-                title="Clear date filters"
-              >
-                ✕
-              </button>
-            )}
           </div>
+
+          {(startDate || endDate) && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setStartDate('')
+                setEndDate('')
+              }}
+              title="Clear date filters"
+              style={{ height: '38px' }}
+            >
+              ✕ Clear
+            </button>
+          )}
         </div>
       </div>
 

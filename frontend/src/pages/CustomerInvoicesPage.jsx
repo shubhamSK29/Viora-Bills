@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useOutletContext } from 'react-router-dom'
 import QRCode from 'qrcode'
-import { customerPortalApi, paymentApi, invoiceApi, companySettingsApi } from '../services/api'
+import { customerPortalApi, paymentApi, invoiceApi, companySettingsApi, generateIdempotencyKey } from '../services/api'
 import { money, formatDate } from '../utils/formatters'
 import StatusBadge from '../components/common/StatusBadge'
 import Pagination from '../components/common/Pagination'
@@ -166,7 +166,9 @@ export default function CustomerInvoicesPage() {
           if (active) setQrCodeUrl('')
         })
     } else {
-      setQrCodeUrl('')
+      Promise.resolve().then(() => {
+        if (active) setQrCodeUrl('')
+      })
     }
     return () => {
       active = false
@@ -192,12 +194,16 @@ export default function CustomerInvoicesPage() {
     }
     setIsSubmittingUpi(true)
     setError('')
+    const idemKey = payingInvoice._upiIdempotencyKey || generateIdempotencyKey()
+    if (!payingInvoice._upiIdempotencyKey) {
+      setPayingInvoice((prev) => (prev ? { ...prev, _upiIdempotencyKey: idemKey } : prev))
+    }
     try {
       const amt = Number(payAmount) || Number(payingInvoice.balance_due) || 0
       const res = await paymentApi.submitUpiReference(payingInvoice.id, {
         reference: trimmedUtr,
         amount: amt,
-      })
+      }, idemKey)
       setUpiSuccessMessage(
         res.message ||
           `UPI transaction reference ${trimmedUtr} submitted successfully! Status is PENDING verification by the accounts team.`
@@ -248,6 +254,10 @@ export default function CustomerInvoicesPage() {
 
     setIsSubmittingCard(true)
     setError('')
+    const idemKey = payingInvoice._cardIdempotencyKey || generateIdempotencyKey()
+    if (!payingInvoice._cardIdempotencyKey) {
+      setPayingInvoice((prev) => (prev ? { ...prev, _cardIdempotencyKey: idemKey } : prev))
+    }
 
     try {
       const res = await paymentApi.submitCardPayment(payingInvoice.id, {
@@ -257,7 +267,7 @@ export default function CustomerInvoicesPage() {
         expiry: cardExpiry.trim(),
         cvv: cardCvv.trim() || undefined,
         notes: cardNotes.trim() || undefined,
-      })
+      }, idemKey)
 
       setCardSuccessMessage(
         res.message ||
