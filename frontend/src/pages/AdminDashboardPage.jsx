@@ -192,7 +192,7 @@ export default function AdminDashboardPage() {
             <h3 className="metric-value" style={{ color: stats.pending_payments > 0 ? '#d97706' : '#64748b' }}>
               {money(stats.pending_payments || 0)}
             </h3>
-            <p className="metric-sub">{collectionRate}% collection rate</p>
+            <p className="metric-sub">{collectionRate}% of accounted revenue collected</p>
           </div>
           <div className="metric-icon-wrap" style={{ background: '#fffbeb', color: '#d97706' }}>
             ⏳

@@ -160,27 +160,20 @@ export default function AcceptInvitePage() {
         }}
       >
         <div style={{ textAlign: 'center', marginBottom: '24px' }}>
-          <div
+          <img
+            src="/viora-bills-logo.png"
+            alt="Viora Bills — Billing, Invoicing & Payments"
             style={{
-              width: '56px',
-              height: '56px',
-              background: 'linear-gradient(135deg, #6366f1, #4f46e5)',
-              borderRadius: '14px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginBottom: '12px',
-              color: '#ffffff',
-              fontSize: '24px',
+              maxWidth: '250px',
+              width: '100%',
+              height: 'auto',
+              objectFit: 'contain',
+              display: 'block',
+              margin: '0 auto 10px',
             }}
-          >
-            🏛️
-          </div>
-          <h1 style={{ fontSize: '22px', fontWeight: 800, color: '#0f172a', margin: '0 0 4px' }}>
-            Viora Bills Client Portal
-          </h1>
+          />
           <p style={{ color: '#64748b', fontSize: '13px', margin: 0 }}>
-            Activate your customer account & access invoices
+            Client Portal — Activate your customer account & access invoices
           </p>
         </div>
 

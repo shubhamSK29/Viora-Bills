@@ -28,8 +28,13 @@ export default function PaymentReceiptModal({
 
   // Keep data state synchronized if payment prop changes
   useEffect(() => {
-    if (payment) {
-      setData(payment)
+    if (!payment) return
+    let active = true
+    Promise.resolve().then(() => {
+      if (active) setData(payment)
+    })
+    return () => {
+      active = false
     }
   }, [payment])
 
@@ -41,13 +46,21 @@ export default function PaymentReceiptModal({
 
     // If payment prop already has full invoice with items, use it directly
     if (payment?.invoice?.items && Array.isArray(payment.invoice.items) && payment.invoice.items.length > 0) {
-      setData(payment)
-      setLoading(false)
+      Promise.resolve().then(() => {
+        if (!isCancelled) {
+          setData(payment)
+          setLoading(false)
+        }
+      })
       return
     }
 
-    setLoading(true)
-    setError('')
+    Promise.resolve().then(() => {
+      if (!isCancelled) {
+        setLoading(true)
+        setError('')
+      }
+    })
     paymentApi
       .getReceipt(pid)
       .then((res) => {
@@ -70,7 +83,7 @@ export default function PaymentReceiptModal({
     return () => {
       isCancelled = true
     }
-  }, [payment?.id, payment?._id, payment?.payment_id, paymentId])
+  }, [payment, paymentId])
 
   // Company details resolution
   const comp =
@@ -114,7 +127,9 @@ export default function PaymentReceiptModal({
           if (isMounted) setQrCodeDataUrl('')
         })
     } else {
-      setQrCodeDataUrl('')
+      Promise.resolve().then(() => {
+        if (isMounted) setQrCodeDataUrl('')
+      })
     }
 
     return () => {
@@ -234,12 +249,16 @@ export default function PaymentReceiptModal({
                       }}
                     />
                   ) : (
-                    <div
-                      className="brand-logo-icon"
-                      style={{ width: '48px', height: '48px', fontSize: '20px' }}
-                    >
-                      VB
-                    </div>
+                    <img
+                      src="/viora-bills-logo.png"
+                      alt="Viora Bills"
+                      style={{
+                        height: '44px',
+                        width: 'auto',
+                        maxWidth: '150px',
+                        objectFit: 'contain',
+                      }}
+                    />
                   )}
                   <div>
                     <h2

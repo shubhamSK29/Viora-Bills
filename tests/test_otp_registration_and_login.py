@@ -12,7 +12,9 @@ client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def cleanup_test_users():
+def cleanup_test_users(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ALLOW_DEV_OTP_PREVIEW", "true")
     test_email = "newcustuser@viorabills.com"
     users_collection.delete_many({"email": test_email})
     customers_collection.delete_many({"email": test_email})

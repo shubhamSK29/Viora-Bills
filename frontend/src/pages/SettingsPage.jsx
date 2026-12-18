@@ -37,7 +37,9 @@ export default function SettingsPage() {
           if (active) setPreviewQrUrl('')
         })
     } else {
-      setPreviewQrUrl('')
+      Promise.resolve().then(() => {
+        if (active) setPreviewQrUrl('')
+      })
     }
 
     return () => {
