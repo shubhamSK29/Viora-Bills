@@ -34,11 +34,22 @@ Thumbs.db
 .env
 *.env
 backend/.env
+backend/.env.staging
+backend/.env.production
 frontend/.env
 frontend/.env.local
 *.env.local
 *.env.*.local
 !*.env.example
+!*.env.*.example
+
+# Logs, temporary files, backups & local database dumps
+*.log
+*.bak
+*.tmp
+*.dump
+*.sqlite
+*.db
 
 # Runtime uploaded product images
 backend/uploads/products/
