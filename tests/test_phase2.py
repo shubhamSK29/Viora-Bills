@@ -36,12 +36,12 @@ def test_customer_gstin_validation_and_registration(admin_headers):
         "state": "Maharashtra",
         "state_code": "27",
         "pincode": "400021",
-        "gstin": "27AAACR7055C1ZL",
+        "gstin": "27AAACR7055C1ZK",
     }
     res_valid = client.post("/customers", json=valid_payload, headers=admin_headers)
     assert res_valid.status_code == 201
     cust_data = res_valid.json()
-    assert cust_data["gstin"] == "27AAACR7055C1ZL"
+    assert cust_data["gstin"] == "27AAACR7055C1ZK"
     assert cust_data["state_code"] == "27"
     assert cust_data["business_name"] == "Reliance Retail Enterprise"
 
@@ -57,7 +57,7 @@ def test_customer_gstin_validation_and_registration(admin_headers):
     # 3. State code mismatch (GSTIN starts with 27, but state_code passed is 29)
     mismatch_payload = {
         "name": "Mismatch State Customer",
-        "gstin": "27AAACR7055C1ZL",
+        "gstin": "27AAACR7055C1ZK",
         "state_code": "29",
     }
     res_mismatch = client.post("/customers", json=mismatch_payload, headers=admin_headers)

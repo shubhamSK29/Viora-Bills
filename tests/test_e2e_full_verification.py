@@ -174,7 +174,7 @@ class TestE2ECompleteBillingWorkflow:
                 "billing_address": "Suite 501, Connaught Place, New Delhi",
                 "state": "Delhi",
                 "state_code": "07",
-                "gstin": "07AAAAA0000A1Z5",
+                "gstin": "07AAAAA0000A1Z4",
             },
         )
         assert cust_res.status_code == 201

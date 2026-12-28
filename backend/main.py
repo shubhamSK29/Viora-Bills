@@ -149,27 +149,41 @@ PRODUCT_UPLOAD_DIR = os.path.join(UPLOAD_DIR, "products")
 os.makedirs(PRODUCT_UPLOAD_DIR, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
-# MongoDB connection.
-MONGODB_URL = os.getenv("MONGODB_URL", "mongodb://127.0.0.1:27017/")
-client = MongoClient(MONGODB_URL, serverSelectionTimeoutMS=3000)
-db = client["viora_bills"]
+from core.database import (
+    MONGODB_URL,
+    MONGODB_DB_NAME,
+    client,
+    db,
+    customers_collection,
+    products_collection,
+    invoices_collection,
+    payments_collection,
+    company_settings_collection,
+    counters_collection,
+    users_collection,
+    customer_invitations_collection,
+    notifications_collection,
+    audit_logs_collection,
+    orders_collection,
+    carts_collection,
+    otps_collection,
+    payment_schedules_collection,
+    payment_idempotency_collection,
+    email_delivery_logs_collection,
+    webhook_events_collection,
+    get_replica_set_status,
+    supports_transactions,
+    run_in_transaction,
+)
+from core.gst import (
+    INDIAN_STATES,
+    GSTIN_REGEX,
+    compute_gstin_check_digit,
+    validate_and_normalize_gstin,
+)
+from routers.health import router as health_router
 
-customers_collection = db["customers"]
-products_collection = db["products"]
-invoices_collection = db["invoices"]
-payments_collection = db["payments"]
-company_settings_collection = db["company_settings"]
-counters_collection = db["counters"]
-users_collection = db["users"]
-customer_invitations_collection = db["customer_invitations"]
-notifications_collection = db["notifications"]
-audit_logs_collection = db["audit_logs"]
-orders_collection = db["orders"]
-carts_collection = db["carts"]
-otps_collection = db["email_otps"]
-payment_schedules_collection = db["payment_schedules"]
-payment_idempotency_collection = db["payment_idempotency"]
-email_delivery_logs_collection = db["email_delivery_logs"]
+app.include_router(health_router)
 
 def setup_database_indexes():
     """
@@ -208,13 +222,37 @@ def setup_database_indexes():
         payments_collection.create_index("payment_method")
         payments_collection.create_index("status")
         payments_collection.create_index("receipt_number", sparse=True)
-        payments_collection.create_index("gateway_payment_id", sparse=True)
+        # Ensure gateway_payment_id unique partial index safely without breaking on legacy duplicates
+        dup_gw = list(payments_collection.aggregate([
+            {"$match": {"gateway_payment_id": {"$type": "string", "$gt": ""}}},
+            {"$group": {"_id": "$gateway_payment_id", "cnt": {"$sum": 1}}},
+            {"$match": {"cnt": {"$gt": 1}}},
+            {"$limit": 1},
+        ]))
+        if dup_gw:
+            logger.error(
+                f"Cannot create unique index on payments.gateway_payment_id due to existing duplicate: {dup_gw[0]['_id']}"
+            )
+        else:
+            for idx_info in payments_collection.list_indexes():
+                if idx_info.get("name") == "gateway_payment_id_1" and not idx_info.get("unique"):
+                    payments_collection.drop_index("gateway_payment_id_1")
+                    break
+            payments_collection.create_index(
+                "gateway_payment_id",
+                unique=True,
+                partialFilterExpression={"gateway_payment_id": {"$type": "string", "$gt": ""}},
+            )
         payments_collection.create_index(
             "idempotency_key",
             unique=True,
             partialFilterExpression={"idempotency_key": {"$type": "string"}},
         )
         payments_collection.create_index("created_at")
+
+        # Durable Webhook Events (PROCESSING / COMPLETED / FAILED lifecycle)
+        webhook_events_collection.create_index("status")
+        webhook_events_collection.create_index("updated_at")
 
         # Payment Idempotency Keys (DB-backed cross-worker deduplication)
         payment_idempotency_collection.create_index("key", unique=True)
@@ -969,47 +1007,7 @@ def verify_and_consume_otp(email: str, otp: str, purpose: str) -> bool:
 
     return True
 
-INDIAN_STATES = {
-    "01": "Jammu and Kashmir",
-    "02": "Himachal Pradesh",
-    "03": "Punjab",
-    "04": "Chandigarh",
-    "05": "Uttarakhand",
-    "06": "Haryana",
-    "07": "Delhi",
-    "08": "Rajasthan",
-    "09": "Uttar Pradesh",
-    "10": "Bihar",
-    "11": "Sikkim",
-    "12": "Arunachal Pradesh",
-    "13": "Nagaland",
-    "14": "Manipur",
-    "15": "Mizoram",
-    "16": "Tripura",
-    "17": "Meghalaya",
-    "18": "Assam",
-    "19": "West Bengal",
-    "20": "Jharkhand",
-    "21": "Odisha",
-    "22": "Chhattisgarh",
-    "23": "Madhya Pradesh",
-    "24": "Gujarat",
-    "26": "Dadra and Nagar Haveli and Daman and Diu",
-    "27": "Maharashtra",
-    "29": "Karnataka",
-    "30": "Goa",
-    "31": "Lakshadweep",
-    "32": "Kerala",
-    "33": "Tamil Nadu",
-    "34": "Puducherry",
-    "35": "Andaman and Nicobar Islands",
-    "36": "Telangana",
-    "37": "Andhra Pradesh",
-    "38": "Ladakh",
-    "97": "Other Territory",
-}
-
-GSTIN_REGEX = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$"
+# INDIAN_STATES and GSTIN_REGEX are imported from core.gst
 
 
 # -------------------------
@@ -1625,11 +1623,23 @@ def get_invoice_lock(invoice_id: str) -> threading.Lock:
         return _invoice_locks[str(invoice_id)]
 
 
-def acquire_invoice_db_lock(invoice_object_id: ObjectId, timeout_seconds: float = 3.0, lease_seconds: float = 10.0) -> str:
+class LockLease:
+    """Represents a fenced MongoDB lease lock with a monotonically increasing sequence token."""
+    __slots__ = ("token", "seq")
+
+    def __init__(self, token: str, seq: int):
+        self.token = token
+        self.seq = seq
+
+
+def acquire_invoice_db_lock(
+    invoice_object_id: ObjectId,
+    timeout_seconds: float = 3.0,
+    lease_seconds: float = 10.0,
+) -> LockLease:
     """
-    Acquire a cross-worker, database-level atomic lease lock on the invoice document
-    using MongoDB's single-document atomic `find_one_and_update`.
-    Safe on both standalone MongoDB and replica sets.
+    Acquire a cross-worker, database-level fenced lease lock on the invoice document
+    using MongoDB's single-document atomic `find_one_and_update` with `$inc: {"payment_lock_seq": 1}`.
     """
     lock_token = secrets.token_hex(16)
     deadline = time.monotonic() + timeout_seconds
@@ -1650,12 +1660,13 @@ def acquire_invoice_db_lock(invoice_object_id: ObjectId, timeout_seconds: float 
                 "$set": {
                     "payment_lock_until": lease_iso,
                     "payment_lock_owner": lock_token,
-                }
+                },
+                "$inc": {"payment_lock_seq": 1},
             },
             return_document=ReturnDocument.AFTER,
         )
         if doc is not None:
-            return lock_token
+            return LockLease(token=lock_token, seq=int(doc.get("payment_lock_seq", 1)))
         if invoices_collection.find_one({"_id": invoice_object_id}, {"_id": 1}) is None:
             raise HTTPException(status_code=404, detail="Invoice not found.")
         time.sleep(0.02)
@@ -1665,11 +1676,50 @@ def acquire_invoice_db_lock(invoice_object_id: ObjectId, timeout_seconds: float 
     )
 
 
-def release_invoice_db_lock(invoice_object_id: ObjectId, lock_token: str) -> None:
-    """Release the MongoDB atomic lease lock if still owned by this request."""
+def verify_and_renew_invoice_db_lock(
+    invoice_object_id: ObjectId,
+    lease: LockLease,
+    lease_seconds: float = 10.0,
+    session=None,
+) -> None:
+    """
+    Atomically verify that `lease` is still the active, unexpired lock owner and extend its lease.
+    Raises HTTP 409 immediately if the lock expired or was superseded by a newer worker.
+    """
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    lease_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+    doc = invoices_collection.find_one_and_update(
+        {
+            "_id": invoice_object_id,
+            "payment_lock_owner": lease.token,
+            "payment_lock_seq": lease.seq,
+            "payment_lock_until": {"$gte": now_iso},
+        },
+        {"$set": {"payment_lock_until": lease_iso}},
+        return_document=ReturnDocument.AFTER,
+        session=session,
+    )
+    if doc is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Invoice payment lock expired or was superseded by another worker. Please retry.",
+        )
+
+
+def release_invoice_db_lock(invoice_object_id: ObjectId, lease: LockLease | str) -> None:
+    """Conditionally release the MongoDB lease lock only if both owner token and fencing seq match."""
     try:
+        if isinstance(lease, LockLease):
+            filt = {
+                "_id": invoice_object_id,
+                "payment_lock_owner": lease.token,
+                "payment_lock_seq": lease.seq,
+            }
+        else:
+            filt = {"_id": invoice_object_id, "payment_lock_owner": lease}
         invoices_collection.update_one(
-            {"_id": invoice_object_id, "payment_lock_owner": lock_token},
+            filt,
             {"$unset": {"payment_lock_until": "", "payment_lock_owner": ""}},
         )
     except Exception as exc:
@@ -1680,7 +1730,11 @@ RECEIVED_PAYMENT_STATUSES = {"SUCCESS", "CLEARED"}
 COMMITTED_PAYMENT_STATUSES = {"SUCCESS", "CLEARED", "PENDING", "PENDING_VERIFICATION"}
 
 
-def compute_invoice_commitments(invoice_object_id: ObjectId, exclude_payment_id: Optional[ObjectId] = None) -> dict:
+def compute_invoice_commitments(
+    invoice_object_id: ObjectId,
+    exclude_payment_id: Optional[ObjectId] = None,
+    session=None,
+) -> dict:
     """
     Compute authoritative Decimal totals from invoices_collection and payments_collection:
     - total_amount: invoice total
@@ -1689,11 +1743,11 @@ def compute_invoice_commitments(invoice_object_id: ObjectId, exclude_payment_id:
     - committed_total: received_total + pending_total
     - available_for_commitment: max(0.00, total_amount - committed_total)
     """
-    invoice = invoices_collection.find_one({"_id": invoice_object_id})
+    invoice = invoices_collection.find_one({"_id": invoice_object_id}, session=session)
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found.")
     total_amount = round_money(invoice.get("total_amount", 0))
-    all_payments = list(payments_collection.find({"invoice_id": str(invoice_object_id)}))
+    all_payments = list(payments_collection.find({"invoice_id": str(invoice_object_id)}, session=session))
 
     received_total = MONEY_ZERO
     pending_total = MONEY_ZERO
@@ -1793,7 +1847,12 @@ def claim_idempotency_key(
             time.sleep(0.03)
 
 
-def complete_idempotency_key(clean_key: Optional[str], status_code: int, response_payload: dict) -> None:
+def complete_idempotency_key(
+    clean_key: Optional[str],
+    status_code: int,
+    response_payload: dict,
+    session=None,
+) -> None:
     if not clean_key:
         return
     payment_idempotency_collection.update_one(
@@ -1806,6 +1865,7 @@ def complete_idempotency_key(clean_key: Optional[str], status_code: int, respons
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         },
+        session=session,
     )
 
 
@@ -1818,24 +1878,24 @@ def abort_idempotency_key(clean_key: Optional[str]) -> None:
         pass
 
 
-def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[dict]:
+def recalculate_invoice_payment_status(
+    invoice_object_id: ObjectId,
+    lock_lease: Optional[LockLease] = None,
+    session=None,
+) -> Optional[dict]:
     """
     Recalculates an invoice's total paid amount, outstanding balance, and status
     using Decimal + ROUND_HALF_UP based on verified and cleared payments.
-
-    Accounting Rules:
-    - Successfully received payments: status in ["SUCCESS", "CLEARED"]
-    - Uncredited / pending: status in ["PENDING", "PENDING_VERIFICATION", "BOUNCED", "FAILED", "CANCELLED"]
-    - Legacy payments without status field default to "SUCCESS"
+    Supports MongoDB transaction `session` and fenced `lock_lease` enforcement.
     """
-    invoice = invoices_collection.find_one({"_id": invoice_object_id})
+    invoice = invoices_collection.find_one({"_id": invoice_object_id}, session=session)
     if not invoice:
         return None
 
     total_amount_dec = round_money(invoice.get("total_amount", 0))
     inv_str_id = str(invoice_object_id)
 
-    all_payments = list(payments_collection.find({"invoice_id": inv_str_id}).sort("created_at", 1))
+    all_payments = list(payments_collection.find({"invoice_id": inv_str_id}, session=session).sort("created_at", 1))
 
     total_paid_dec = MONEY_ZERO
     successful_payments = []
@@ -1880,8 +1940,13 @@ def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[
     payment_mode_summary = ", ".join(modes) if modes else ("Not Recorded" if total_paid > 0 else None)
     has_pending = any(p.get("status") in ["PENDING", "PENDING_VERIFICATION"] for p in all_payments)
 
-    invoices_collection.update_one(
-        {"_id": invoice_object_id},
+    inv_filter: dict[str, Any] = {"_id": invoice_object_id}
+    if lock_lease is not None:
+        inv_filter["payment_lock_owner"] = lock_lease.token
+        inv_filter["payment_lock_seq"] = lock_lease.seq
+
+    upd_res = invoices_collection.update_one(
+        inv_filter,
         {
             "$set": {
                 "amount_paid": total_paid,
@@ -1894,10 +1959,16 @@ def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         },
+        session=session,
     )
+    if lock_lease is not None and upd_res.matched_count == 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Invoice payment lock was superseded before balance recalculation could commit.",
+        )
 
     old_status = invoice.get("status")
-    if old_status and old_status != new_status:
+    if old_status and old_status != new_status and session is None:
         log_audit_event(
             actor={"email": "system", "role": "system"},
             action="INVOICE_STATUS_CHANGED",
@@ -1915,7 +1986,7 @@ def recalculate_invoice_payment_status(invoice_object_id: ObjectId) -> Optional[
             },
         )
 
-    updated = invoices_collection.find_one({"_id": invoice_object_id})
+    updated = invoices_collection.find_one({"_id": invoice_object_id}, session=session)
     return serialize_document(updated) if updated else None
 
 
@@ -1933,46 +2004,7 @@ def verify_razorpay_signature(order_id: str, payment_id: str, signature: str) ->
 
 
 
-def validate_and_normalize_gstin(
-    gstin: Optional[str],
-    state_code: Optional[str] = None,
-    state: Optional[str] = None,
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Validate Indian 15-char GSTIN and ensure state code consistency."""
-    if not gstin:
-        clean_code = clean_optional(state_code)
-        if clean_code and len(clean_code) == 1:
-            clean_code = f"0{clean_code}"
-        clean_st = clean_optional(state)
-        if not clean_st and clean_code:
-            clean_st = INDIAN_STATES.get(clean_code)
-        return None, clean_code, clean_st
-
-    gstin = gstin.strip().upper()
-    if not re.fullmatch(GSTIN_REGEX, gstin):
-        raise HTTPException(
-            status_code=422,
-            detail="Invalid GSTIN format. Expected 15 characters (e.g. 27AABCU9603R1ZM).",
-        )
-
-    gst_prefix = gstin[:2]
-    clean_code = clean_optional(state_code)
-    if clean_code:
-        if len(clean_code) == 1:
-            clean_code = f"0{clean_code}"
-        if clean_code != gst_prefix:
-            raise HTTPException(
-                status_code=422,
-                detail=f"State code '{clean_code}' does not match GSTIN state prefix '{gst_prefix}'.",
-            )
-    else:
-        clean_code = gst_prefix
-
-    clean_st = clean_optional(state)
-    if not clean_st:
-        clean_st = INDIAN_STATES.get(clean_code)
-
-    return gstin, clean_code, clean_st
+# validate_and_normalize_gstin is imported from core.gst
 
 
 def calculate_invoice_taxes(
@@ -3255,21 +3287,7 @@ def home():
     }
 
 
-@app.get("/health")
-def health_check():
-    try:
-        client.admin.command("ping")
-        return {
-            "status": "healthy",
-            "application": "Viora Bills",
-            "database": "connected",
-        }
-    except PyMongoError:
-        return {
-            "status": "unhealthy",
-            "application": "Viora Bills",
-            "database": "disconnected",
-        }
+# /health endpoint is provided by routers.health.router
 
 
 @app.get("/health/database")
@@ -5311,14 +5329,30 @@ def submit_customer_upi_payment(
         if idem_key:
             payment_doc["idempotency_key"] = idem_key
 
-        res = payments_collection.insert_one(payment_doc)
-        updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
+        pay_obj_id = ObjectId()
+        op_id = secrets.token_hex(16)
+        payment_doc["_id"] = pay_obj_id
+        payment_doc["operation_id"] = op_id
+        payment_doc["fencing_seq"] = db_lock_token.seq
+
+        def _tx_submit_upi(session):
+            verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_token, session=session)
+            payments_collection.insert_one(payment_doc, session=session)
+            try:
+                return recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_token, session=session)
+            except Exception:
+                if session is None:
+                    payments_collection.delete_one({"_id": pay_obj_id, "operation_id": op_id, "fencing_seq": db_lock_token.seq})
+                raise
+
+        updated_invoice = run_in_transaction(_tx_submit_upi)
+        res_id_str = str(pay_obj_id)
 
         log_audit_event(
             actor=current_user,
             action="SUBMIT_UPI_CLAIM",
             resource_type="payment",
-            resource_id=str(res.inserted_id),
+            resource_id=res_id_str,
             details={
                 "invoice_id": invoice_id,
                 "invoice_number": invoice.get("invoice_number", ""),
@@ -5336,7 +5370,7 @@ def submit_customer_upi_payment(
         )
 
         safe_p = serialize_document(payment_doc)
-        safe_p["id"] = str(res.inserted_id)
+        safe_p["id"] = res_id_str
         resp_body = {
             "message": f"UPI transaction reference '{clean_ref}' submitted successfully. Your payment is PENDING verification by our accounts team.",
             "payment": safe_p,
@@ -5488,14 +5522,30 @@ def submit_customer_card_payment(
         if idem_key:
             payment_doc["idempotency_key"] = idem_key
 
-        res = payments_collection.insert_one(payment_doc)
-        updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
+        pay_obj_id = ObjectId()
+        op_id = secrets.token_hex(16)
+        payment_doc["_id"] = pay_obj_id
+        payment_doc["operation_id"] = op_id
+        payment_doc["fencing_seq"] = db_lock_token.seq
+
+        def _tx_submit_card(session):
+            verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_token, session=session)
+            payments_collection.insert_one(payment_doc, session=session)
+            try:
+                return recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_token, session=session)
+            except Exception:
+                if session is None:
+                    payments_collection.delete_one({"_id": pay_obj_id, "operation_id": op_id, "fencing_seq": db_lock_token.seq})
+                raise
+
+        updated_invoice = run_in_transaction(_tx_submit_card)
+        res_id_str = str(pay_obj_id)
 
         log_audit_event(
             actor=current_user,
             action="SUBMIT_CARD_CLAIM",
             resource_type="payment",
-            resource_id=str(res.inserted_id),
+            resource_id=res_id_str,
             details={
                 "invoice_id": invoice_id,
                 "invoice_number": invoice.get("invoice_number", ""),
@@ -5515,7 +5565,7 @@ def submit_customer_card_payment(
         )
 
         safe_p = serialize_document(payment_doc)
-        safe_p["id"] = str(res.inserted_id)
+        safe_p["id"] = res_id_str
         resp_body = {
             "message": f"Card payment of ₹{pay_amount:,.2f} ({card_network} ending in {card_last4}) submitted successfully. Your payment is PENDING verification by our accounts team.",
             "payment": safe_p,
@@ -5638,12 +5688,12 @@ def create_payment(
     if cached_resp is not None:
         return cached_resp
 
-    inv_lock = get_invoice_lock(str(invoice_object_id))
-    db_lock_token = None
+    db_lock_lease = None
     try:
-        with inv_lock:
-            db_lock_token = acquire_invoice_db_lock(invoice_object_id)
-            commit_info = compute_invoice_commitments(invoice_object_id)
+        db_lock_lease = acquire_invoice_db_lock(invoice_object_id)
+
+        def _tx_create_payment(session):
+            commit_info = compute_invoice_commitments(invoice_object_id, session=session)
             invoice = commit_info["invoice"]
             available_dec = commit_info["available_for_commitment"]
 
@@ -5658,14 +5708,16 @@ def create_payment(
                     detail=f"Payment exceeds the outstanding balance of {available_dec:.2f} (available after pending commitments).",
                 )
 
-            # Prevent duplicate UPI transaction references
             norm_method = payment_method.upper()
             if "UPI" in norm_method and clean_ref:
-                existing_upi = payments_collection.find_one({
-                    "payment_method": {"$regex": "^UPI$", "$options": "i"},
-                    "reference": clean_ref,
-                    "status": {"$in": ["SUCCESS", "PENDING_VERIFICATION"]},
-                })
+                existing_upi = payments_collection.find_one(
+                    {
+                        "payment_method": {"$regex": "^UPI$", "$options": "i"},
+                        "reference": clean_ref,
+                        "status": {"$in": ["SUCCESS", "PENDING_VERIFICATION"]},
+                    },
+                    session=session,
+                )
                 if existing_upi:
                     raise HTTPException(
                         status_code=409,
@@ -5683,22 +5735,20 @@ def create_payment(
 
             receipt_number = get_next_receipt_number(now_dt)
 
-            # Lookup customer name and invoice number for denormalized audit safety
             invoice_number = invoice.get("invoice_number", "")
             customer_name = ""
             cust_id = invoice.get("customer_id")
             if cust_id:
                 try:
-                    cust_obj = customers_collection.find_one({"_id": ObjectId(cust_id) if isinstance(cust_id, str) and ObjectId.is_valid(cust_id) else cust_id})
+                    cust_obj = customers_collection.find_one(
+                        {"_id": ObjectId(cust_id) if isinstance(cust_id, str) and ObjectId.is_valid(cust_id) else cust_id},
+                        session=session,
+                    )
                     if cust_obj:
                         customer_name = cust_obj.get("name", "")
                 except Exception:
                     customer_name = ""
 
-            # Status rules:
-            # Cheque: initially PENDING (does not reduce invoice balance until cleared)
-            # UPI with is_verified=False: PENDING_VERIFICATION (needs staff UTR verification)
-            # Cash, Card, Bank Transfer: SUCCESS
             if "CHEQUE" in norm_method:
                 status = "PENDING"
             elif "UPI" in norm_method and payment.is_verified is False:
@@ -5706,7 +5756,10 @@ def create_payment(
             else:
                 status = "SUCCESS"
 
+            payment_obj_id = ObjectId()
+            operation_id = secrets.token_hex(16)
             payment_document = {
+                "_id": payment_obj_id,
                 "invoice_id": payment.invoice_id,
                 "invoice_number": invoice_number,
                 "customer_id": str(invoice["customer_id"]),
@@ -5724,6 +5777,8 @@ def create_payment(
                 "cheque_number": clean_optional(payment.cheque_number),
                 "bank_name": clean_optional(payment.bank_name),
                 "cheque_date": clean_optional(payment.cheque_date),
+                "operation_id": operation_id,
+                "fencing_seq": db_lock_lease.seq,
                 "status_history": [
                     {
                         "from_status": None,
@@ -5739,50 +5794,30 @@ def create_payment(
             if idem_key:
                 payment_document["idempotency_key"] = idem_key
 
-            result = payments_collection.insert_one(payment_document)
-
-            log_audit_event(
-                actor=current_user,
-                action="RECORD_PAYMENT",
-                resource_type="payment",
-                resource_id=str(result.inserted_id),
-                details={
-                    "amount": amount,
-                    "payment_method": payment_method,
-                    "status": status,
-                    "receipt_number": receipt_number,
-                    "invoice_number": invoice_number,
-                    "customer_name": customer_name,
-                },
-            )
-            if cust_id:
-                create_notification(
-                    title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
-                    message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
-                    recipient_role="customer",
-                    customer_id=str(cust_id),
-                    notification_type="payment",
-                    link="/customer/payments",
+            # Fenced pre-commit verification & lease renewal
+            verify_and_renew_invoice_db_lock(invoice_object_id, db_lock_lease, session=session)
+            payments_collection.insert_one(payment_document, session=session)
+            try:
+                updated_invoice = recalculate_invoice_payment_status(
+                    invoice_object_id,
+                    lock_lease=db_lock_lease,
+                    session=session,
                 )
-            create_notification(
-                title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
-                message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
-                recipient_role="admin",
-                notification_type="payment",
-                link="/payments",
-            )
+            except Exception:
+                if session is None:
+                    # Standalone compensating rollback scoped strictly to this operation_id + fencing_seq
+                    payments_collection.delete_one({
+                        "_id": payment_obj_id,
+                        "operation_id": operation_id,
+                        "fencing_seq": db_lock_lease.seq,
+                    })
+                raise
 
-            # Synchronize invoice paid amounts and balance due according to verified payments
-            updated_invoice = recalculate_invoice_payment_status(invoice_object_id)
             if updated_invoice is None:
-                updated_invoice = serialize_document(invoices_collection.find_one({"_id": invoice_object_id}))
+                updated_invoice = serialize_document(invoices_collection.find_one({"_id": invoice_object_id}, session=session))
 
             safe_payment = serialize_document(payment_document)
-            safe_payment["id"] = str(result.inserted_id)
-
-            # Automatically dispatch payment receipt PDF via email for successful payments
-            if status in ("SUCCESS", "CLEARED"):
-                background_tasks.add_task(dispatch_payment_receipt_email, str(result.inserted_id))
+            safe_payment["id"] = str(payment_obj_id)
 
             response_body = {
                 "message": "Payment recorded successfully.",
@@ -5795,8 +5830,46 @@ def create_payment(
                     "status": updated_invoice.get("status", "UNPAID"),
                 },
             }
-            complete_idempotency_key(idem_key, 201, response_body)
-            return response_body
+            complete_idempotency_key(idem_key, 201, response_body, session=session)
+            return response_body, str(payment_obj_id), status, invoice_number, customer_name, cust_id, receipt_number
+
+        response_body, inserted_pay_id, status, invoice_number, customer_name, cust_id, receipt_number = run_in_transaction(_tx_create_payment)
+
+        # Side effects run ONLY after transaction/operation commits
+        log_audit_event(
+            actor=current_user,
+            action="RECORD_PAYMENT",
+            resource_type="payment",
+            resource_id=inserted_pay_id,
+            details={
+                "amount": amount,
+                "payment_method": payment_method,
+                "status": status,
+                "receipt_number": receipt_number,
+                "invoice_number": invoice_number,
+                "customer_name": customer_name,
+            },
+        )
+        if cust_id:
+            create_notification(
+                title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
+                message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
+                recipient_role="customer",
+                customer_id=str(cust_id),
+                notification_type="payment",
+                link="/customer/payments",
+            )
+        create_notification(
+            title=f"Payment Recorded ({payment_method}): ₹{amount:,.2f}",
+            message=f"{payment_method} payment of ₹{amount:,.2f} recorded for Invoice {invoice_number}.",
+            recipient_role="admin",
+            notification_type="payment",
+            link="/payments",
+        )
+        if status in ("SUCCESS", "CLEARED"):
+            background_tasks.add_task(dispatch_payment_receipt_email, inserted_pay_id)
+
+        return response_body
 
     except HTTPException:
         abort_idempotency_key(idem_key)
@@ -5808,8 +5881,8 @@ def create_payment(
             detail="Database operation failed while recording the payment.",
         )
     finally:
-        if db_lock_token:
-            release_invoice_db_lock(invoice_object_id, db_lock_token)
+        if db_lock_lease is not None:
+            release_invoice_db_lock(invoice_object_id, db_lock_lease)
 
 
 @app.patch("/payments/{payment_id}/status")
@@ -5833,7 +5906,7 @@ def update_payment_status(
             detail=f"Invalid status '{new_status}'. Must be one of: {', '.join(sorted(valid_statuses))}",
         )
 
-    db_lock_token = None
+    db_lock_lease = None
     inv_obj_id = None
     try:
         payment = payments_collection.find_one({"_id": pay_obj_id})
@@ -5850,21 +5923,18 @@ def update_payment_status(
         invoice_str_id = payment.get("invoice_id")
         if invoice_str_id and ObjectId.is_valid(invoice_str_id):
             inv_obj_id = ObjectId(invoice_str_id)
-            inv_lock = get_invoice_lock(invoice_str_id)
-            with inv_lock:
-                db_lock_token = acquire_invoice_db_lock(inv_obj_id)
-                # Re-fetch payment inside lock
-                payment = payments_collection.find_one({"_id": pay_obj_id})
-                old_status = (payment.get("status") or "SUCCESS").upper()
-                if old_status == new_status:
-                    return {
-                        "message": f"Payment is already in status '{new_status}'.",
-                        "payment": serialize_document(payment),
-                    }
+            db_lock_lease = acquire_invoice_db_lock(inv_obj_id)
 
-                # Revalidate balance when transitioning into a received/committed status
-                pay_amount_dec = round_money(payment.get("amount", 0))
-                commit_info = compute_invoice_commitments(inv_obj_id, exclude_payment_id=pay_obj_id)
+            def _tx_update_status(session):
+                cur_payment = payments_collection.find_one({"_id": pay_obj_id}, session=session)
+                if not cur_payment:
+                    raise HTTPException(status_code=404, detail="Payment record not found.")
+                cur_old_status = (cur_payment.get("status") or "SUCCESS").upper()
+                if cur_old_status == new_status:
+                    return None, cur_old_status, cur_payment, None
+
+                pay_amount_dec = round_money(cur_payment.get("amount", 0))
+                commit_info = compute_invoice_commitments(inv_obj_id, exclude_payment_id=pay_obj_id, session=session)
                 if new_status in RECEIVED_PAYMENT_STATUSES:
                     if commit_info["received_total"] + pay_amount_dec > commit_info["total_amount"]:
                         raise HTTPException(
@@ -5883,8 +5953,10 @@ def update_payment_status(
                         )
 
                 now_iso = datetime.now(timezone.utc).isoformat()
+                transition_id = secrets.token_hex(16)
                 history_entry = {
-                    "from_status": old_status,
+                    "transition_id": transition_id,
+                    "from_status": cur_old_status,
                     "to_status": new_status,
                     "changed_by": current_user.get("email"),
                     "changed_at": now_iso,
@@ -5893,6 +5965,8 @@ def update_payment_status(
 
                 update_fields: dict[str, Any] = {
                     "status": new_status,
+                    "last_transition_id": transition_id,
+                    "fencing_seq": db_lock_lease.seq,
                     "updated_at": now_iso,
                 }
                 if new_status == "CLEARED":
@@ -5901,36 +5975,83 @@ def update_payment_status(
                     update_fields["bounced_at"] = now_iso
                     update_fields["bounce_reason"] = clean_optional(status_update.reason)
 
-                payments_collection.update_one(
-                    {"_id": pay_obj_id},
-                    {
-                        "$set": update_fields,
-                        "$push": {"status_history": history_entry},
-                    },
+                verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                updated_pay = payments_collection.find_one_and_update(
+                    {"_id": pay_obj_id, "status": cur_old_status},
+                    {"$set": update_fields, "$push": {"status_history": history_entry}},
+                    return_document=ReturnDocument.AFTER,
+                    session=session,
                 )
-                updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
+                if updated_pay is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Payment status was modified concurrently by another worker. Please retry.",
+                    )
+
+                try:
+                    upd_inv = recalculate_invoice_payment_status(
+                        inv_obj_id,
+                        lock_lease=db_lock_lease,
+                        session=session,
+                    )
+                except Exception:
+                    if session is None:
+                        payments_collection.update_one(
+                            {
+                                "_id": pay_obj_id,
+                                "status": new_status,
+                                "last_transition_id": transition_id,
+                                "fencing_seq": db_lock_lease.seq,
+                            },
+                            {
+                                "$set": {"status": cur_old_status, "updated_at": datetime.now(timezone.utc).isoformat()},
+                                "$push": {
+                                    "status_history": {
+                                        "from_status": new_status,
+                                        "to_status": cur_old_status,
+                                        "changed_by": "system",
+                                        "changed_at": datetime.now(timezone.utc).isoformat(),
+                                        "reason": "Compensating rollback after fenced invoice update failure",
+                                    }
+                                },
+                            },
+                        )
+                    raise
+                return upd_inv, cur_old_status, updated_pay, transition_id
+
+            updated_invoice, old_status, saved_payment, _ = run_in_transaction(_tx_update_status)
+            if updated_invoice is None and (saved_payment.get("status") or "").upper() == new_status:
+                # Idempotent already-in-status check inside lock
+                if len(saved_payment.get("status_history", [])) == len(payment.get("status_history", [])):
+                    return {
+                        "message": f"Payment is already in status '{new_status}'.",
+                        "payment": serialize_document(saved_payment),
+                    }
         else:
             now_iso = datetime.now(timezone.utc).isoformat()
+            transition_id = secrets.token_hex(16)
             history_entry = {
+                "transition_id": transition_id,
                 "from_status": old_status,
                 "to_status": new_status,
                 "changed_by": current_user.get("email"),
                 "changed_at": now_iso,
                 "reason": clean_optional(status_update.reason),
             }
-            update_fields = {"status": new_status, "updated_at": now_iso}
+            update_fields = {"status": new_status, "last_transition_id": transition_id, "updated_at": now_iso}
             if new_status == "CLEARED":
                 update_fields["cleared_at"] = now_iso
             elif new_status == "BOUNCED":
                 update_fields["bounced_at"] = now_iso
                 update_fields["bounce_reason"] = clean_optional(status_update.reason)
-            payments_collection.update_one(
-                {"_id": pay_obj_id},
+            saved_payment = payments_collection.find_one_and_update(
+                {"_id": pay_obj_id, "status": old_status},
                 {"$set": update_fields, "$push": {"status_history": history_entry}},
+                return_document=ReturnDocument.AFTER,
             )
+            if saved_payment is None:
+                raise HTTPException(status_code=409, detail="Payment status was modified concurrently.")
             updated_invoice = None
-
-        saved_payment = payments_collection.find_one({"_id": pay_obj_id})
 
         log_audit_event(
             actor=current_user,
@@ -5975,8 +6096,8 @@ def update_payment_status(
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database operation failed while updating payment status.")
     finally:
-        if db_lock_token and inv_obj_id is not None:
-            release_invoice_db_lock(inv_obj_id, db_lock_token)
+        if db_lock_lease is not None and inv_obj_id is not None:
+            release_invoice_db_lock(inv_obj_id, db_lock_lease)
 
 
 def get_razorpay_gateway_state() -> dict:
@@ -6203,10 +6324,26 @@ def verify_card_payment(
         if idem_key:
             payment_doc["idempotency_key"] = idem_key
 
-        res = payments_collection.insert_one(payment_doc)
-        updated_invoice = recalculate_invoice_payment_status(inv_obj_id)
-        saved_payment = payments_collection.find_one({"_id": res.inserted_id})
-        background_tasks.add_task(dispatch_payment_receipt_email, str(res.inserted_id))
+        pay_obj_id = ObjectId()
+        op_id = secrets.token_hex(16)
+        payment_doc["_id"] = pay_obj_id
+        payment_doc["operation_id"] = op_id
+        payment_doc["fencing_seq"] = db_lock_token.seq
+
+        def _tx_verify_card(session):
+            verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_token, session=session)
+            payments_collection.insert_one(payment_doc, session=session)
+            try:
+                upd_inv = recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_token, session=session)
+            except Exception:
+                if session is None:
+                    payments_collection.delete_one({"_id": pay_obj_id, "operation_id": op_id, "fencing_seq": db_lock_token.seq})
+                raise
+            sav_p = payments_collection.find_one({"_id": pay_obj_id}, session=session)
+            return upd_inv, sav_p
+
+        updated_invoice, saved_payment = run_in_transaction(_tx_verify_card)
+        background_tasks.add_task(dispatch_payment_receipt_email, str(pay_obj_id))
 
         resp_body = {
             "message": "Card payment verified and recorded successfully.",
@@ -6253,17 +6390,56 @@ async def card_payment_webhook(request: Request, background_tasks: BackgroundTas
 
     event = data.get("event", "")
     event_id = data.get("id") or request.headers.get("X-Razorpay-Event-Id") or ""
+    claim_token = secrets.token_hex(16)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    wh_lease_iso = (now_dt + timedelta(seconds=30)).isoformat()
 
-    # Atomic idempotent webhook event deduplication
+    # Durable atomic webhook event claim (PROCESSING / COMPLETED / FAILED lifecycle)
     if event_id:
         try:
-            counters_collection.insert_one({
-                "_id": f"webhook_{event_id}",
+            webhook_events_collection.insert_one({
+                "_id": event_id,
                 "event": event,
-                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "status": "PROCESSING",
+                "claim_token": claim_token,
+                "lease_until": wh_lease_iso,
+                "attempts": 1,
+                "created_at": now_iso,
+                "updated_at": now_iso,
             })
         except DuplicateKeyError:
-            return {"status": "already_processed"}
+            existing_wh = webhook_events_collection.find_one({"_id": event_id})
+            if existing_wh and existing_wh.get("status") == "COMPLETED":
+                return {"status": "already_processed"}
+            # Allow safe takeover if previous attempt FAILED or PROCESSING lease expired (crashed worker)
+            reclaimed = webhook_events_collection.find_one_and_update(
+                {
+                    "_id": event_id,
+                    "$or": [
+                        {"status": "FAILED"},
+                        {"status": "PROCESSING", "lease_until": {"$lt": now_iso}},
+                    ],
+                },
+                {
+                    "$set": {
+                        "status": "PROCESSING",
+                        "claim_token": claim_token,
+                        "lease_until": wh_lease_iso,
+                        "updated_at": now_iso,
+                    },
+                    "$inc": {"attempts": 1},
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if reclaimed is None:
+                latest_wh = webhook_events_collection.find_one({"_id": event_id})
+                if latest_wh and latest_wh.get("status") == "COMPLETED":
+                    return {"status": "already_processed"}
+                raise HTTPException(
+                    status_code=409,
+                    detail="Webhook event is currently being processed by another worker.",
+                )
 
     payment_entity = data.get("payload", {}).get("payment", {}).get("entity", {})
     payment_id = payment_entity.get("id")
@@ -6276,172 +6452,247 @@ async def card_payment_webhook(request: Request, background_tasks: BackgroundTas
 
     if event in ("payment.captured", "order.paid", "payment.authorized", "payment.failed") and invoice_id and payment_id:
         inv_obj_id = valid_object_id(invoice_id, "invoice")
-        db_lock_token = None
+        db_lock_lease = None
         try:
-            db_lock_token = acquire_invoice_db_lock(inv_obj_id)
-            commit_info = compute_invoice_commitments(inv_obj_id)
-            inv = commit_info["invoice"]
-            existing = payments_collection.find_one({"gateway_payment_id": payment_id})
-            now_dt = datetime.now(timezone.utc)
+            db_lock_lease = acquire_invoice_db_lock(inv_obj_id)
 
-            if event in ("payment.captured", "order.paid"):
-                if existing:
-                    old_st = (existing.get("status") or "").upper()
-                    if old_st in ("PENDING", "PENDING_VERIFICATION"):
-                        # Delayed capture reconciliation
-                        available_excluding = commit_info["available_for_commitment"] + round_money(existing.get("amount", 0))
-                        if amount_dec <= MONEY_ZERO or amount_dec > available_excluding:
-                            logger.warning(f"Webhook capture {payment_id} skipped: amount {amount_dec} exceeds available {available_excluding}")
-                        else:
-                            payments_collection.update_one(
-                                {"_id": existing["_id"]},
-                                {
-                                    "$set": {"status": "SUCCESS", "updated_at": now_dt.isoformat()},
-                                    "$push": {
-                                        "status_history": {
-                                            "from_status": old_st,
-                                            "to_status": "SUCCESS",
-                                            "changed_by": "webhook@razorpay",
-                                            "changed_at": now_dt.isoformat(),
-                                            "reason": f"Captured via webhook event {event}",
-                                        }
+            def _tx_webhook(session):
+                commit_info = compute_invoice_commitments(inv_obj_id, session=session)
+                inv = commit_info["invoice"]
+                existing = payments_collection.find_one({"gateway_payment_id": payment_id}, session=session)
+                tx_now = datetime.now(timezone.utc)
+                email_payment_id = None
+
+                if event in ("payment.captured", "order.paid"):
+                    if existing:
+                        old_st = (existing.get("status") or "").upper()
+                        if old_st in ("PENDING", "PENDING_VERIFICATION"):
+                            available_excluding = commit_info["available_for_commitment"] + round_money(existing.get("amount", 0))
+                            if amount_dec <= MONEY_ZERO or amount_dec > available_excluding:
+                                logger.warning(f"Webhook capture {payment_id} skipped: amount {amount_dec} exceeds available {available_excluding}")
+                            else:
+                                verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                                transition_id = secrets.token_hex(16)
+                                payments_collection.find_one_and_update(
+                                    {"_id": existing["_id"], "status": old_st},
+                                    {
+                                        "$set": {
+                                            "status": "SUCCESS",
+                                            "last_transition_id": transition_id,
+                                            "fencing_seq": db_lock_lease.seq,
+                                            "updated_at": tx_now.isoformat(),
+                                        },
+                                        "$push": {
+                                            "status_history": {
+                                                "transition_id": transition_id,
+                                                "from_status": old_st,
+                                                "to_status": "SUCCESS",
+                                                "changed_by": "webhook@razorpay",
+                                                "changed_at": tx_now.isoformat(),
+                                                "reason": f"Captured via webhook event {event}",
+                                            }
+                                        },
                                     },
-                                },
-                            )
-                            recalculate_invoice_payment_status(inv_obj_id)
-                            background_tasks.add_task(dispatch_payment_receipt_email, str(existing["_id"]))
-                else:
-                    available_dec = commit_info["available_for_commitment"]
-                    if amount_dec <= MONEY_ZERO or amount_dec > available_dec:
-                        logger.warning(
-                            f"Webhook capture {payment_id} rejected for invoice {invoice_id}: "
-                            f"amount {amount_dec} exceeds available commitment {available_dec}"
-                        )
+                                    session=session,
+                                )
+                                recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_lease, session=session)
+                                email_payment_id = str(existing["_id"])
                     else:
+                        available_dec = commit_info["available_for_commitment"]
+                        if amount_dec <= MONEY_ZERO or amount_dec > available_dec:
+                            logger.warning(
+                                f"Webhook capture {payment_id} rejected for invoice {invoice_id}: "
+                                f"amount {amount_dec} exceeds available commitment {available_dec}"
+                            )
+                        else:
+                            verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                            pay_obj_id = ObjectId()
+                            op_id = secrets.token_hex(16)
+                            doc = {
+                                "_id": pay_obj_id,
+                                "invoice_id": invoice_id,
+                                "invoice_number": inv.get("invoice_number", ""),
+                                "customer_id": str(inv["customer_id"]),
+                                "receipt_number": get_next_receipt_number(tx_now),
+                                "amount": amount,
+                                "payment_method": "Card",
+                                "status": "SUCCESS",
+                                "gateway_name": "razorpay",
+                                "gateway_order_id": order_id,
+                                "gateway_payment_id": payment_id,
+                                "reference": payment_id,
+                                "notes": "Verified via Razorpay Webhook",
+                                "payment_date": tx_now.strftime("%Y-%m-%d"),
+                                "recorded_by": "webhook@razorpay",
+                                "recorded_by_name": "Razorpay Webhook",
+                                "operation_id": op_id,
+                                "fencing_seq": db_lock_lease.seq,
+                                "status_history": [
+                                    {
+                                        "from_status": None,
+                                        "to_status": "SUCCESS",
+                                        "changed_by": "webhook@razorpay",
+                                        "changed_at": tx_now.isoformat(),
+                                        "reason": f"Captured via webhook event {event}",
+                                    }
+                                ],
+                                "created_at": tx_now.isoformat(),
+                                "updated_at": tx_now.isoformat(),
+                            }
+                            try:
+                                payments_collection.insert_one(doc, session=session)
+                            except DuplicateKeyError:
+                                email_payment_id = None
+                            else:
+                                try:
+                                    recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_lease, session=session)
+                                except Exception:
+                                    if session is None:
+                                        payments_collection.delete_one({
+                                            "_id": pay_obj_id,
+                                            "operation_id": op_id,
+                                            "fencing_seq": db_lock_lease.seq,
+                                        })
+                                    raise
+                                email_payment_id = str(pay_obj_id)
+
+                elif event == "payment.authorized":
+                    if not existing and amount_dec > MONEY_ZERO and amount_dec <= commit_info["available_for_commitment"]:
+                        verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                        pay_obj_id = ObjectId()
+                        op_id = secrets.token_hex(16)
                         doc = {
+                            "_id": pay_obj_id,
                             "invoice_id": invoice_id,
                             "invoice_number": inv.get("invoice_number", ""),
                             "customer_id": str(inv["customer_id"]),
-                            "receipt_number": get_next_receipt_number(now_dt),
+                            "receipt_number": get_next_receipt_number(tx_now),
                             "amount": amount,
                             "payment_method": "Card",
-                            "status": "SUCCESS",
+                            "status": "PENDING_VERIFICATION",
                             "gateway_name": "razorpay",
                             "gateway_order_id": order_id,
                             "gateway_payment_id": payment_id,
                             "reference": payment_id,
-                            "notes": "Verified via Razorpay Webhook",
-                            "payment_date": now_dt.strftime("%Y-%m-%d"),
+                            "notes": "Authorized via Razorpay Webhook (awaiting capture)",
+                            "payment_date": tx_now.strftime("%Y-%m-%d"),
                             "recorded_by": "webhook@razorpay",
                             "recorded_by_name": "Razorpay Webhook",
+                            "operation_id": op_id,
+                            "fencing_seq": db_lock_lease.seq,
                             "status_history": [
                                 {
                                     "from_status": None,
-                                    "to_status": "SUCCESS",
+                                    "to_status": "PENDING_VERIFICATION",
                                     "changed_by": "webhook@razorpay",
-                                    "changed_at": now_dt.isoformat(),
-                                    "reason": f"Captured via webhook event {event}",
+                                    "changed_at": tx_now.isoformat(),
+                                    "reason": "Authorized via webhook; awaiting capture",
                                 }
                             ],
-                            "created_at": now_dt.isoformat(),
-                            "updated_at": now_dt.isoformat(),
+                            "created_at": tx_now.isoformat(),
+                            "updated_at": tx_now.isoformat(),
                         }
-                        res_insert = payments_collection.insert_one(doc)
-                        recalculate_invoice_payment_status(inv_obj_id)
-                        background_tasks.add_task(dispatch_payment_receipt_email, str(res_insert.inserted_id))
+                        try:
+                            payments_collection.insert_one(doc, session=session)
+                            recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_lease, session=session)
+                        except DuplicateKeyError:
+                            pass
 
-            elif event == "payment.authorized":
-                # Delayed capture: hold as PENDING_VERIFICATION commitment, never SUCCESS until captured
-                if not existing and amount_dec > MONEY_ZERO and amount_dec <= commit_info["available_for_commitment"]:
-                    doc = {
-                        "invoice_id": invoice_id,
-                        "invoice_number": inv.get("invoice_number", ""),
-                        "customer_id": str(inv["customer_id"]),
-                        "receipt_number": get_next_receipt_number(now_dt),
-                        "amount": amount,
-                        "payment_method": "Card",
-                        "status": "PENDING_VERIFICATION",
-                        "gateway_name": "razorpay",
-                        "gateway_order_id": order_id,
-                        "gateway_payment_id": payment_id,
-                        "reference": payment_id,
-                        "notes": "Authorized via Razorpay Webhook (awaiting capture)",
-                        "payment_date": now_dt.strftime("%Y-%m-%d"),
-                        "recorded_by": "webhook@razorpay",
-                        "recorded_by_name": "Razorpay Webhook",
-                        "status_history": [
-                            {
-                                "from_status": None,
-                                "to_status": "PENDING_VERIFICATION",
-                                "changed_by": "webhook@razorpay",
-                                "changed_at": now_dt.isoformat(),
-                                "reason": "Authorized via webhook; awaiting capture",
-                            }
-                        ],
-                        "created_at": now_dt.isoformat(),
-                        "updated_at": now_dt.isoformat(),
-                    }
-                    payments_collection.insert_one(doc)
-                    recalculate_invoice_payment_status(inv_obj_id)
-
-            elif event == "payment.failed":
-                if existing:
-                    old_st = (existing.get("status") or "").upper()
-                    if old_st not in ("SUCCESS", "CLEARED", "FAILED"):
-                        payments_collection.update_one(
-                            {"_id": existing["_id"]},
-                            {
-                                "$set": {"status": "FAILED", "updated_at": now_dt.isoformat()},
-                                "$push": {
-                                    "status_history": {
-                                        "from_status": old_st,
-                                        "to_status": "FAILED",
-                                        "changed_by": "webhook@razorpay",
-                                        "changed_at": now_dt.isoformat(),
-                                        "reason": "Gateway payment failed via webhook",
-                                    }
+                elif event == "payment.failed":
+                    if existing:
+                        old_st = (existing.get("status") or "").upper()
+                        if old_st not in ("SUCCESS", "CLEARED", "FAILED"):
+                            verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                            payments_collection.find_one_and_update(
+                                {"_id": existing["_id"], "status": old_st},
+                                {
+                                    "$set": {"status": "FAILED", "fencing_seq": db_lock_lease.seq, "updated_at": tx_now.isoformat()},
+                                    "$push": {
+                                        "status_history": {
+                                            "from_status": old_st,
+                                            "to_status": "FAILED",
+                                            "changed_by": "webhook@razorpay",
+                                            "changed_at": tx_now.isoformat(),
+                                            "reason": "Gateway payment failed via webhook",
+                                        }
+                                    },
                                 },
-                            },
-                        )
-                        recalculate_invoice_payment_status(inv_obj_id)
-                else:
-                    doc = {
-                        "invoice_id": invoice_id,
-                        "invoice_number": inv.get("invoice_number", ""),
-                        "customer_id": str(inv["customer_id"]),
-                        "receipt_number": get_next_receipt_number(now_dt),
-                        "amount": amount,
-                        "payment_method": "Card",
-                        "status": "FAILED",
-                        "gateway_name": "razorpay",
-                        "gateway_order_id": order_id,
-                        "gateway_payment_id": payment_id,
-                        "reference": payment_id,
-                        "notes": "Payment failed at Razorpay gateway",
-                        "payment_date": now_dt.strftime("%Y-%m-%d"),
-                        "recorded_by": "webhook@razorpay",
-                        "recorded_by_name": "Razorpay Webhook",
-                        "status_history": [
-                            {
-                                "from_status": None,
-                                "to_status": "FAILED",
-                                "changed_by": "webhook@razorpay",
-                                "changed_at": now_dt.isoformat(),
-                                "reason": "Payment failed via webhook",
-                            }
-                        ],
-                        "created_at": now_dt.isoformat(),
-                        "updated_at": now_dt.isoformat(),
-                    }
-                    payments_collection.insert_one(doc)
-                    recalculate_invoice_payment_status(inv_obj_id)
-        except HTTPException as he:
-            logger.warning(f"Webhook HTTP warning for invoice {invoice_id}: {he.detail}")
-        except Exception as e:
-            logger.error(f"Webhook processing error for invoice {invoice_id}: {e}")
+                                session=session,
+                            )
+                            recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_lease, session=session)
+                    else:
+                        verify_and_renew_invoice_db_lock(inv_obj_id, db_lock_lease, session=session)
+                        pay_obj_id = ObjectId()
+                        doc = {
+                            "_id": pay_obj_id,
+                            "invoice_id": invoice_id,
+                            "invoice_number": inv.get("invoice_number", ""),
+                            "customer_id": str(inv["customer_id"]),
+                            "receipt_number": get_next_receipt_number(tx_now),
+                            "amount": amount,
+                            "payment_method": "Card",
+                            "status": "FAILED",
+                            "gateway_name": "razorpay",
+                            "gateway_order_id": order_id,
+                            "gateway_payment_id": payment_id,
+                            "reference": payment_id,
+                            "notes": "Payment failed at Razorpay gateway",
+                            "payment_date": tx_now.strftime("%Y-%m-%d"),
+                            "recorded_by": "webhook@razorpay",
+                            "recorded_by_name": "Razorpay Webhook",
+                            "fencing_seq": db_lock_lease.seq,
+                            "status_history": [
+                                {
+                                    "from_status": None,
+                                    "to_status": "FAILED",
+                                    "changed_by": "webhook@razorpay",
+                                    "changed_at": tx_now.isoformat(),
+                                    "reason": "Payment failed via webhook",
+                                }
+                            ],
+                            "created_at": tx_now.isoformat(),
+                            "updated_at": tx_now.isoformat(),
+                        }
+                        try:
+                            payments_collection.insert_one(doc, session=session)
+                            recalculate_invoice_payment_status(inv_obj_id, lock_lease=db_lock_lease, session=session)
+                        except DuplicateKeyError:
+                            pass
+
+                if event_id:
+                    webhook_events_collection.update_one(
+                        {"_id": event_id, "claim_token": claim_token},
+                        {"$set": {"status": "COMPLETED", "completed_at": tx_now.isoformat(), "updated_at": tx_now.isoformat()}},
+                        session=session,
+                    )
+                return email_payment_id
+
+            email_pay_id = run_in_transaction(_tx_webhook)
+            if email_pay_id:
+                background_tasks.add_task(dispatch_payment_receipt_email, email_pay_id)
+
+        except Exception as exc:
+            logger.error(f"Webhook processing error for event {event_id} / invoice {invoice_id}: {exc}")
+            if event_id:
+                webhook_events_collection.update_one(
+                    {"_id": event_id, "claim_token": claim_token},
+                    {
+                        "$set": {
+                            "status": "FAILED",
+                            "error_detail": str(exc)[:300],
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    },
+                )
+            raise HTTPException(status_code=500, detail="Webhook processing failed; safe to retry.")
         finally:
-            if db_lock_token:
-                release_invoice_db_lock(inv_obj_id, db_lock_token)
+            if db_lock_lease is not None:
+                release_invoice_db_lock(inv_obj_id, db_lock_lease)
+    elif event_id:
+        webhook_events_collection.update_one(
+            {"_id": event_id, "claim_token": claim_token},
+            {"$set": {"status": "COMPLETED", "completed_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat()}},
+        )
 
     return {"status": "ok"}
 
@@ -6893,12 +7144,7 @@ def update_company_settings(
     upi_id = clean_optional(settings_in.upi_id)
 
     if gstin:
-        gstin = gstin.upper().strip()
-        if not re.fullmatch(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$", gstin):
-            raise HTTPException(
-                status_code=422,
-                detail="Invalid GSTIN format. Expected 15 characters (e.g. 27AABCU9603R1ZM).",
-            )
+        gstin, _, _ = validate_and_normalize_gstin(gstin)
 
     if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=422, detail="Please enter a valid email address.")

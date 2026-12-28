@@ -88,7 +88,7 @@ def test_company_settings_valid_update(admin_headers):
     valid_payload = {
         "company_name": "Viora Bills Pvt Ltd",
         "business_address": "Plot 42, Tech Park, Pune, Maharashtra",
-        "gstin": "27AABCU9603R1ZM",
+        "gstin": "27AABCU9603R1ZN",
         "phone": "+91 9876543210",
         "email": "billing@viorabills.com",
         "state": "Maharashtra",

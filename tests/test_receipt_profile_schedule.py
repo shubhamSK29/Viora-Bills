@@ -39,7 +39,7 @@ def setup_test_environment():
                 "email": "billing@viorabills.com",
                 "phone": "+91 9876543210",
                 "address": "401 Tech Park, Mumbai",
-                "gstin": "27ABCDE1234F1Z5",
+                "gstin": "27ABCDE1234F1Z0",
                 "state": "Maharashtra",
             }
         },
@@ -89,7 +89,7 @@ def setup_test_environment():
         "phone": "+91 9988776655",
         "business_name": "Acme Retailers Pvt Ltd",
         "billing_address": "12 Market Street, Pune",
-        "gstin": "27AABCA1111A1Z1",
+        "gstin": "27AABCA1111A1ZR",
         "state": "Maharashtra",
         "city": "Pune",
         "pincode": "411001",
@@ -220,7 +220,7 @@ def test_customer_profile_editing_and_historical_immutability():
         "full_name": "Acme Retailers Updated",
         "phone": "+91 9988776600",
         "business_name": "Acme Global Solutions LLP",
-        "gstin": "27AAAAA0000A1Z5",
+        "gstin": "27AAAAA0000A1Z2",
         "business_phone": "020 2567 8900",
         "billing_address": "Suite 500, Cyber Tower, Hinjawadi",
         "city": "Pune",
@@ -231,7 +231,7 @@ def test_customer_profile_editing_and_historical_immutability():
     assert patch_res.status_code == 200
     updated_cust = patch_res.json()["customer"]
     assert updated_cust["business_name"] == "Acme Global Solutions LLP"
-    assert updated_cust["gstin"] == "27AAAAA0000A1Z5"
+    assert updated_cust["gstin"] == "27AAAAA0000A1Z2"
 
     # 3. Verify user document full_name was also synchronized
     user_doc = users_collection.find_one({"email": "test_customer1@viorabills.com"})
